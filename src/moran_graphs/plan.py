@@ -175,7 +175,9 @@ def repeats_label(sim):
 def save_plan(plan, path):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(plan, indent=2) + "\n")
+    # "x" raises FileExistsError: replacing a plan, whose results may be on disk, is done by deleting it first
+    with path.open("x") as file:
+        file.write(json.dumps(plan, indent=2) + "\n")
     return path
 
 
