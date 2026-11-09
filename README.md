@@ -20,14 +20,23 @@ uv sync          # on a compute node (`inode`): compiles the Rust engine in rust
 ```
 
 `from moran_graphs import PopulationGraph, simulate` gives the graph factories and the engine.
-`notebooks/try_simulation.ipynb` shows single runs; `batch.ipynb` writes batch plans and reads their reports.
+`notebooks/try_simulation.ipynb` shows single runs. Batch plans are scripts in `plans/`; finished batches are read
+in marimo notebooks (`notebooks/*.py`):
+```
+uv run marimo edit notebooks --headless --host 0.0.0.0 --port 2718 --token-password '<choose one>'
+```
+then tunnel the port (`ssh -L 2718:<host>:2718 ...`) and open `http://localhost:2718`. `report.py` shows how one
+batch ran (verification, speed, Monte Carlo precision); `size_sweep.py`, `asymmetric_lungs.py`, `avian_shapes.py`
+and `fish_shapes.py` hold each family's science figures, with the batches to read listed in a `BATCHES` cell.
 
 ## Running a batch on WEXAC (LSF)
 
 Batch data goes to `$MORAN_GRAPHS_DATA` (default `/home/labs/pilpel/matanyaw/moran-graphs-data`), never into the repo.
 
-1. **Write a plan** in `batch.ipynb` (`make_plan`, `spec`, `describe`, `save_plan`). It saves `plans/<batch>.json`:
-   graph recipes, r values, repeats, seeds and LSF settings.
+1. **Write a plan** as a script `plans/<batch>.py` (`make_plan`, `spec`, `describe`, `save_plan`; copy an existing
+   one). The batch name is the file name. `uv run python plans/<batch>.py` saves `plans/<batch>.json` next to it:
+   graph recipes, r values, repeats, seeds and LSF settings. `save_plan` refuses to overwrite a plan. A stage-two
+   batch is its own script that calls `stage_two_plan` on a finished pilot.
 2. **Submit** from the repo:
    ```
    uv run python -m moran_graphs.hpc submit plans/<batch>.json --dry-run   # builds every graph to check the plan, creates nothing (inode for large plans)
@@ -41,7 +50,8 @@ Batch data goes to `$MORAN_GRAPHS_DATA` (default `/home/labs/pilpel/matanyaw/mor
 4. **Recover:** `uv run python -m moran_graphs.hpc resume <batch>` reruns only missing chunks and finalizes;
    `finalize <batch>` rebuilds the report by hand.
 5. **Read:** `<batch>/report/` holds `verification.txt`, `speed.txt`, `results.parquet` (one row per graph and r,
-   with graph properties), `histograms.parquet` and `chunk_timing.parquet`; `hpc.load_report(<batch>)` loads them.
+   with graph properties), `histograms.parquet` and `chunk_timing.parquet`; `hpc.load_report(<batch>)` loads them,
+   and `notebooks/report.py` shows them.
 
 Without LSF (on an inode), `submit plans/<batch>.json --local` runs the same chain with local processes.
 
