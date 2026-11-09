@@ -13,3 +13,6 @@ wheels/
 target/
 rust/exact/numeric-solve
 *.so
+
+# marimo session caches (cell outputs)
+__marimo__/
