@@ -35,7 +35,8 @@ Batch data goes to `$MORAN_GRAPHS_DATA` (default `/home/labs/pilpel/matanyaw/mor
 
 1. **Write a plan** as a script `plans/<batch>.py` (`make_plan`, `spec`, `describe`, `save_plan`; copy an existing
    one). The batch name is the file name. `uv run python plans/<batch>.py` saves `plans/<batch>.json` next to it:
-   graph recipes, r values, repeats, seeds and LSF settings. `save_plan` refuses to overwrite a plan. A stage-two
+   graph recipes, r values, repeats, seeds and LSF settings. `save_plan` refuses to overwrite a plan. The JSON is
+   gitignored: `submit` copies it to `<data>/<batch>/plan.json`, which is the record of what ran. A stage-two
    batch is its own script that calls `stage_two_plan` on a finished pilot.
 2. **Submit** from the repo:
    ```
