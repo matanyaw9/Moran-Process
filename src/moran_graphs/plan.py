@@ -322,9 +322,11 @@ def stage_two_run(pilot_run, pilot_results, name, seed, target=HALF_WIDTH_TARGET
     eps = np.where(pilot_results["factory"] == "random_graph", random_target, target)
     n = np.ceil(((Z95 / eps) ** 2 * np.maximum(1 - p, cv ** 2) / p) / 1000).astype(np.int64) * 1000
     table = [[h, float(r), int(k)] for h, r, k in zip(pilot_results["hash"], pilot_results["r"], n)]
-    return make_run(name, pilot_run["zoo"], pilot_run["r_values"], table, seed,
-                    pilot_run["update_rule"], pilot_run["engine"], pilot_run["max_steps"],
-                    f"stage two of {pilot_run['name']}: n per cell for a 95% relative half-width")
+    run = make_run(name, pilot_run["zoo"], pilot_run["r_values"], table, seed,
+                   pilot_run["update_rule"], pilot_run["engine"], pilot_run["max_steps"],
+                   f"stage two of {pilot_run['name']}: n per cell for a 95% relative half-width")
+    run["pilot"] = pilot_run["name"]  # plots compare the two
+    return run
 
 
 def describe_run(run):

@@ -1,119 +1,80 @@
-"""Running a batch plan on WEXAC LSF.
+"""Running zoos and runs: a dispatcher hands out blocks of runs to workers, here or on WEXAC LSF.
 
-    python -m moran_graphs.hpc submit plan.json [--dry-run | --local]
-    python -m moran_graphs.hpc status   <batch>
-    python -m moran_graphs.hpc properties <batch>
-    python -m moran_graphs.hpc finalize <batch>
-    python -m moran_graphs.hpc resume   <batch> [--n-workers K] [--local]
+    python -m moran_graphs.hpc zoo <zoo> [--local]                 build a zoo's graphs, then properties
+    python -m moran_graphs.hpc run <run> --workers K [--local]      simulate a run on a built zoo
+    python -m moran_graphs.hpc status <run>
+    python -m moran_graphs.hpc resume <run> --workers K [--local]   continue from results.jsonl
+    python -m moran_graphs.hpc finalize <run>                       rewrite the report from results.jsonl
 
-submit (login node, light) -> prepare job -> worker array + properties job -> finalize job.
-The properties job runs alongside the workers, so slow metrics (betweenness) do not hold
-up the simulations. If prepare fails, LSF kills every job waiting on it (bsub -ti).
---dry-run builds every graph to catch plan errors before anything is queued; for a
-large plan that takes long enough to need an inode.
-
-Workers pull chunks from one work list. A chunk is claimed by atomically creating
-claims/<chunk_id> (O_EXCL: of two workers, exactly one succeeds), so every chunk runs
-once and the batch ends about one chunk after the first worker runs out of work.
-Each chunk has its own seed, so who runs it does not change its numbers.
-
-Batch directory (<batch> is a name under MORAN_GRAPHS_DATA, or a path):
-    plan.json, submissions.json   the plan and the LSF job ids of each submission
-    graphs.npz, graphs.parquet    every graph as CSR, and its recipe and N
-    chunks.parquet                the work list, written last by prepare
-    properties.parquet            structural metrics per graph, from the properties job
-    claims/, journals/            who claimed what (a journal lets a requeued job redo its own)
-    results/<chunk_id>.parquet    summaries + timing of a finished chunk
-    runs/<chunk_id>.parquet       every run, only if plan.sim.keep_runs
-    report/                       results, histograms, chunk_timing, verification, speed
-    logs/                         LSF stdout/stderr
+On WEXAC the dispatcher is a 1-core job and the workers an array that starts after it. With --local
+the dispatcher runs in this process and the workers are subprocesses. See PIPELINE.md.
 """
 
 import argparse
-import itertools
+import bisect
 import json
+import math
 import os
 import re
+import secrets
 import socket
 import subprocess
 import sys
 import time
-from pathlib import Path
+from collections import defaultdict
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import parse_qs, urlparse
+from urllib.request import Request, urlopen
 
 import numpy as np
 import pandas as pd
-import scipy.sparse as sp
 
-from moran_graphs.engine import CENSORED, HIST_BINS, WILD_TYPE, simulate, summarize
-from moran_graphs.plan import build_zoo, describe, load_plan, make_chunks, repeats_label, repeats_per_cell, save_plan
-from moran_graphs.properties import graph_from_W, properties
+from moran_graphs.engine import CENSORED, ENGINES, EXTINCT, FIXED, HIST_BINS, summarize_block
+from moran_graphs.plan import (block_inputs, cells, compute_zoo_properties, load_run, read_graph, run_dir,
+                               write_zoo_graphs, zoo_dir)
 
-DATA_ROOT = Path(os.environ.get("MORAN_GRAPHS_DATA", "/home/labs/pilpel/matanyaw/moran-graphs-data"))
-ALIVE = {"PEND", "RUN", "PSUSP", "USUSP", "SSUSP", "WAIT"}  # SSUSP is preempted, not finished
+BLOCK_SECONDS = 60  # target block length: bounds the run's tail and the work lost when a worker dies
+MIN_DEADLINE = 600  # an unanswered block goes out again after this, or after 10x its expected time
+RESERVE_WORKERS = 4  # idle workers kept waiting while blocks are out, in case one goes out again
+IDLE_LIMIT = 3 * 3600  # no block out and no worker asking for this long: the dispatcher gives up
+WORKER_MEMORY_MB = 1000
+JOB_MEMORY_MB = 8000  # the dispatcher (it runs finalize) and the zoo jobs
 
 
-def batch_path(batch) -> Path:
-    path = Path(batch)
-    return path if path.is_absolute() or path.exists() else DATA_ROOT / batch
+def _write_json(path, value):
+    """Write then rename, so a reader never sees half a file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.tmp"
+    tmp.write_text(json.dumps(value, indent=2) + "\n")
+    os.replace(tmp, path)
 
 
 def _write_parquet(df, path):
-    """Write then rename, so a killed job never leaves a half-written file. The temp name
-    starts with '.', which pyarrow skips when reading a directory."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.tmp"
     df.to_parquet(tmp, index=False)
     os.replace(tmp, path)
 
 
-def _log(msg):
-    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}", flush=True)
+def _log(message):
+    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {message}", flush=True)
 
 
-# --- graphs as concatenated CSR ---------------------------------------------------
+# --- LSF ---------------------------------------------------------------------------------------------
 
 
-def save_csr(path, matrices):
-    n = np.array([W.shape[0] for W in matrices])
-    np.savez(
-        path,
-        n=n,
-        indptr=np.concatenate([W.indptr for W in matrices]),
-        indices=np.concatenate([W.indices for W in matrices]),
-        weights=np.concatenate([W.data for W in matrices]).astype(np.float64),
-        ptr_start=np.concatenate([[0], np.cumsum(n + 1)]),
-        edge_start=np.concatenate([[0], np.cumsum([W.nnz for W in matrices])]),
-    )
-
-
-def read_csr(z, i):
-    n, p0, e0 = int(z["n"][i]), z["ptr_start"][i], z["edge_start"][i]
-    e1 = z["edge_start"][i + 1]
-    return sp.csr_array(
-        (z["weights"][e0:e1], z["indices"][e0:e1], z["indptr"][p0 : p0 + n + 1]), shape=(n, n)
-    )
-
-
-# --- LSF -----------------------------------------------------------------------
-
-
-def _bsub(batch, label, args, queue, memory_mb, array=None, wait=None):
-    """Submits `python -m moran_graphs.hpc <args>` with the script piped on stdin (a
-    command string would be re-evaluated by the shell). Returns the numeric job id."""
-    name = f"{batch.name}_{label}" + (f"[1-{array}]" if array else "")
-    lines = [
-        "#!/bin/bash",
-        f"#BSUB -J {name}",
-        f"#BSUB -q {queue}",
-        f'#BSUB -R "rusage[mem={memory_mb}]"',
-        f"#BSUB -o {batch}/logs/{label}_%J_%I.out",
-        f"#BSUB -e {batch}/logs/{label}_%J_%I.err",
-        # -ti kills the job as soon as `wait` can never hold (e.g. prepare failed), instead of
-        # leaving it pending forever.
-        *([f'#BSUB -w "{wait}"', "#BSUB -ti"] if wait else []),
-        # The venv python directly, not `uv run`: a thousand jobs must not each sync the env.
-        f"exec {sys.executable} -u -m moran_graphs.hpc {args}",
-    ]
+def _bsub(directory, job_name, args, queue, memory_mb, array=None, wait=None):
+    """Submits `python -m moran_graphs.hpc <args>` with its script piped on stdin (a command string
+    would be re-evaluated by the shell), logging to directory/logs. Returns the job id."""
+    name = f"{job_name}[1-{array}]" if array else job_name
+    lines = ["#!/bin/bash", f"#BSUB -J {name}", f"#BSUB -q {queue}", f'#BSUB -R "rusage[mem={memory_mb}]"',
+             f"#BSUB -o {directory}/logs/{job_name}_%J_%I.out", f"#BSUB -e {directory}/logs/{job_name}_%J_%I.err"]
+    if wait:
+        # -ti kills the job as soon as `wait` can never hold, instead of leaving it pending forever
+        lines += [f'#BSUB -w "{wait}"', "#BSUB -ti"]
+    # the venv's python directly, not `uv run`: a thousand jobs must not each sync the environment
+    lines.append(f"exec {sys.executable} -u -m moran_graphs.hpc {args}")
+    (directory / "logs").mkdir(parents=True, exist_ok=True)
     out = subprocess.run(["bsub"], input="\n".join(lines) + "\n", text=True, capture_output=True)
     match = re.search(r"Job <(\d+)>", out.stdout)
     if out.returncode or not match:
@@ -122,429 +83,590 @@ def _bsub(batch, label, args, queue, memory_mb, array=None, wait=None):
     return match.group(1)
 
 
-def _record_submission(batch, **ids):
-    path = batch / "submissions.json"
-    subs = json.loads(path.read_text()) if path.exists() else []
-    subs.append({"time": time.time(), **ids})
-    path.write_text(json.dumps(subs, indent=2) + "\n")
+def _record_submission(directory, **job_ids):
+    path = directory / "submissions.json"
+    submissions = json.loads(path.read_text()) if path.exists() else []
+    _write_json(path, submissions + [{"time": time.time(), **job_ids}])
 
 
-def _submit_workers(batch, plan, n_workers, prepare=None, properties=None):
-    lsf = plan["lsf"]
-    workers = _bsub(batch, "worker", f"worker {batch} --n-workers {n_workers}", lsf["queue"],
-                    lsf["memory_mb"], array=n_workers, wait=f"done({prepare})" if prepare else None)
-    # ended, not done: one failed worker must not block it. done(properties) too, which needs
-    # prepare done, because workers killed after a failed prepare also count as ended.
-    wait = f"ended({workers})" + (f" && done({properties})" if properties else "")
-    final = _bsub(batch, "finalize", f"finalize {batch}", lsf["queue"], lsf["big_memory_mb"], wait=wait)
-    return workers, final
+def _kill_workers(name):
+    """Kills a run's worker arrays: once its dispatcher is gone, workers still pending would only
+    start to find no one to ask."""
+    path = run_dir(name) / "submissions.json"
+    for submission in json.loads(path.read_text()) if path.exists() else []:
+        subprocess.run(["bkill", submission["workers"]], capture_output=True)
 
 
-def _alive_jobs():
-    """'jobid index' of every unfinished LSF job of this user (index 0 for non-arrays)."""
-    out = subprocess.run(["bjobs", "-noheader", "-o", "jobid jobindex stat"], text=True, capture_output=True)
-    return {f"{j} {i}" for j, i, stat in (line.split() for line in out.stdout.splitlines()) if stat in ALIVE}
+# --- commands ----------------------------------------------------------------------------------------
 
 
-def _run_local(batch, n_workers, prepare_first=False):
-    """The LSF chain as local processes, for testing on an inode."""
-    py = [sys.executable, "-u", "-m", "moran_graphs.hpc"]
-    if prepare_first:
-        subprocess.run([*py, "prepare", str(batch)], check=True)
-        subprocess.run([*py, "properties", str(batch)], check=True)
-    job = f"local{int(time.time())}"
-    procs = [
-        subprocess.Popen([*py, "worker", str(batch), "--n-workers", str(n_workers)],
-                         env={**os.environ, "LSB_JOBID": job, "LSB_JOBINDEX": str(i)})
-        for i in range(1, n_workers + 1)
-    ]
-    for p in procs:
-        p.wait()
-    return finalize(batch)
-
-
-# --- commands ------------------------------------------------------------------
-
-
-def submit(plan_path, dry_run=False, local=False):
-    plan = load_plan(plan_path)
-    batch = batch_path(plan["batch_name"])
-    if dry_run:
-        # The full check: building the zoo is what raises plan errors, such as too few
-        # distinct random graphs. A real submit leaves the building to the prepare job.
-        describe(plan)
-        print(f"  {len(build_zoo(plan))} distinct graphs")
-        print(f"[dry run] would create {batch}")
-        return
-    if (batch / "plan.json").exists():
-        raise FileExistsError(f"{batch} already holds a batch: choose a new batch_name, or resume it")
-    (batch / "logs").mkdir(parents=True, exist_ok=True)
-    save_plan(plan, batch / "plan.json")
+def submit_zoo(name, local=False, queue="gsla-cpu"):
+    """Builds a zoo's graphs, then its properties: here, or as two LSF jobs (properties after build)."""
     if local:
-        return _run_local(batch, plan["lsf"]["n_workers"], prepare_first=True)
-    lsf = plan["lsf"]
-    prep = _bsub(batch, "prepare", f"prepare {batch}", lsf["queue"], lsf["big_memory_mb"])
-    props = _bsub(batch, "properties", f"properties {batch}", lsf["queue"], lsf["big_memory_mb"],
-                  wait=f"done({prep})")
-    workers, final = _submit_workers(batch, plan, lsf["n_workers"], prepare=prep, properties=props)
-    _record_submission(batch, prepare=prep, properties=props, workers=workers, finalize=final,
-                       n_workers=lsf["n_workers"])
+        write_zoo_graphs(name)
+        compute_zoo_properties(name)
+        return
+    directory = zoo_dir(name)
+    build = _bsub(directory, f"{name}_build", f"build-zoo {name}", queue, JOB_MEMORY_MB)
+    properties = _bsub(directory, f"{name}_properties", f"properties-zoo {name}", queue, JOB_MEMORY_MB,
+                       wait=f"done({build})")
+    _record_submission(directory, build=build, properties=properties)
 
 
-def prepare(batch):
-    """Builds the graphs and the work list. Properties come later, from compute_properties."""
-    batch = batch_path(batch)
-    plan = load_plan(batch / "plan.json")
-    t0 = time.time()
-    zoo = build_zoo(plan)
-    _log(f"built {len(zoo)} graphs in {time.time() - t0:.1f}s")
-    graphs = pd.DataFrame([{
-        "graph_idx": idx, "hash": rec["hash"], "name": rec["graph"].name, "category": rec["graph"].category,
-        "factory": plan["specs"][rec["spec_idx"]]["factory"], "spec_idx": rec["spec_idx"],
-        "kwargs": json.dumps(rec["kwargs"]), "n_nodes": rec["W"].shape[0],  # make_chunks costs by N
-    } for idx, rec in enumerate(zoo)])
-    save_csr(batch / "graphs.npz", [rec["W"] for rec in zoo])
-    _write_parquet(graphs, batch / "graphs.parquet")
-    chunks = make_chunks(plan, graphs)
-    _write_parquet(chunks, batch / "chunks.parquet")  # last: its existence means "prepared"
-    _log(f"{len(chunks)} chunks for {plan['lsf']['n_workers']} workers, done in {time.time() - t0:.1f}s")
+def submit_run(name, workers, local=False, queue="gsla-cpu", memory_mb=WORKER_MEMORY_MB):
+    """Starts a run on a built zoo: its dispatcher and `workers` workers. Local runs return the report."""
+    zoo = zoo_dir(load_run(name)["zoo"])
+    if not (zoo / "graphs.parquet").exists():
+        raise FileNotFoundError(f"zoo {zoo.name} is not built: `python -m moran_graphs.hpc zoo {zoo.name}`")
+    if (run_dir(name) / "results.jsonl").exists():
+        raise FileExistsError(f"{name} has results already: use resume")
+    return _launch(name, workers, local, queue, memory_mb)
 
 
-def compute_properties(batch):
-    """Structural metrics of every graph in graphs.npz, keyed by hash."""
-    batch = batch_path(batch)
-    graphs = pd.read_parquet(batch / "graphs.parquet", columns=["graph_idx", "hash"])
-    z = np.load(batch / "graphs.npz")
-    t0 = time.time()
-    rows = []
-    for idx, h in zip(graphs["graph_idx"], graphs["hash"]):
-        rows.append({"hash": h, **properties(graph_from_W(read_csr(z, idx)))})
-        if (idx + 1) % 500 == 0:
-            _log(f"properties of {idx + 1}/{len(graphs)} graphs")
-    _write_parquet(pd.DataFrame(rows), batch / "properties.parquet")
-    _log(f"properties of {len(graphs)} graphs in {time.time() - t0:.1f}s")
+def resume(name, workers, local=False, queue="gsla-cpu", memory_mb=WORKER_MEMORY_MB):
+    """Continues a run whose dispatcher stopped: a new one hands out every run results.jsonl lacks."""
+    if _live_status(name) is not None:
+        raise RuntimeError(f"the dispatcher of {name} is still answering")
+    return _launch(name, workers, local, queue, memory_mb)
 
 
-def worker(batch, n_workers, index=None):
-    batch = batch_path(batch)
-    index = index or int(os.environ["LSB_JOBINDEX"])
-    job = os.environ.get("LSB_JOBID", "manual")
-    me = f"{job} {index}"
-    plan = load_plan(batch / "plan.json")
-    sim = plan["sim"]
-    chunks = pd.read_parquet(batch / "chunks.parquet")
-    col = {k: chunks[k].to_numpy() for k in chunks}  # per-column arrays keep the uint64 seeds exact
-    z = np.load(batch / "graphs.npz")
-    claims, results = batch / "claims", batch / "results"
-    claims.mkdir(exist_ok=True)
-    (batch / "journals").mkdir(exist_ok=True)
-    journal = batch / "journals" / f"{job}.{index}"
-    graph = {"idx": None, "W": None}  # chunks of one graph are contiguous, so one is enough
+def _launch(name, workers, local, queue, memory_mb):
+    directory = run_dir(name)
+    (directory / "logs").mkdir(parents=True, exist_ok=True)
+    (directory / "dispatcher.json").unlink(missing_ok=True)  # a stale address would mislead the workers
+    if not local:
+        dispatcher_job = _bsub(directory, f"{name}_dispatcher", f"dispatcher {name}", queue, JOB_MEMORY_MB)
+        workers_job = _bsub(directory, f"{name}_worker", f"worker {name}", queue, memory_mb, array=workers,
+                            wait=f"started({dispatcher_job})")
+        _record_submission(directory, dispatcher=dispatcher_job, workers=workers_job, n_workers=workers)
+        return None
+    command = [sys.executable, "-u", "-m", "moran_graphs.hpc", "worker", name]
+    processes = [subprocess.Popen(command, env={**os.environ, "LSB_JOBINDEX": str(index)})
+                 for index in range(1, workers + 1)]
+    try:
+        finished = dispatcher(name, local=True, workers_alive=lambda: any(p.poll() is None for p in processes))
+    finally:
+        for process in processes:
+            process.terminate()  # those still waiting for a block that will not come
+            process.wait()
+    if not finished:
+        raise RuntimeError(f"{name} is incomplete: every worker exited (see their errors above)")
+    return load_report(name)
 
-    def claim(cid):
+
+def _live_status(name):
+    """The dispatcher's progress, or None if no dispatcher is answering."""
+    try:
+        url, token = _address(name)
+        with urlopen(f"{url}/status?token={token}", timeout=10) as response:
+            return json.loads(response.read())
+    except OSError:  # no address file, connection refused or timed out
+        return None
+
+
+def status(name):
+    live = _live_status(name)
+    if live is not None:
+        print(f"{name}: {live['runs_done']:,} of {live['runs_total']:,} runs "
+              f"({live['runs_done'] / live['runs_total']:.1%}), {live['cells_done']:,} of {live['cells_total']:,} "
+              f"cells done, {live['blocks_out']} blocks out, {live['workers_last_minute']} workers in the last "
+              f"minute, {live['elapsed_seconds'] / 60:.0f} min elapsed")
+        return
+    run = load_run(name)
+    total = cells(run, pd.read_parquet(zoo_dir(run["zoo"]) / "graphs.parquet"))["n_runs"].sum()
+    done = sum(block["stop"] - block["start"] for block in _read_results(run_dir(name) / "results.jsonl")[0])
+    print(f"{name}: no dispatcher answering; {done:,} of {total:,} runs in results.jsonl")
+
+
+# --- dispatcher --------------------------------------------------------------------------------------
+
+
+def dispatcher(name, local=False, workers_alive=None):
+    """Serves a run until every cell is complete, then writes its report and returns True. Returns
+    False, leaving the rest to `resume`, once no worker is left: `workers_alive()` turns False (local),
+    or no block is out and no worker asked for IDLE_LIMIT seconds."""
+    state = _Dispatcher(name)
+    server = HTTPServer(("127.0.0.1" if local else "0.0.0.0", 0), _Handler)
+    server.state, server.token = state, secrets.token_hex(16)
+    server.timeout = 1  # handle_request returns at least every second, so the loop below keeps checking
+    ip = "127.0.0.1" if local else socket.gethostbyname(socket.gethostname())
+    _write_json(run_dir(name) / "dispatcher.json", {"ip": ip, "port": server.server_address[1], "token": server.token,
+                                                   "host": socket.gethostname(), "pid": os.getpid()})
+    _log(f"dispatcher of {name} at {ip}:{server.server_address[1]}: {json.dumps(state.status())}")
+    last_log = time.time()
+    try:
+        while not state.complete():
+            server.handle_request()
+            state.expire()
+            idle = not state.in_flight and time.time() - state.last_request > IDLE_LIMIT
+            if idle or (workers_alive is not None and not workers_alive()):
+                _log(f"no workers left, {name} is incomplete: {json.dumps(state.status())}; continue with resume")
+                return False
+            if time.time() - last_log > 60:
+                _log(json.dumps(state.status()))
+                last_log = time.time()
+    finally:
+        server.server_close()
+        (run_dir(name) / "dispatcher.json").unlink(missing_ok=True)
+        if not local:
+            _kill_workers(name)
+    _log(f"{name} complete: {json.dumps(state.status())}")
+    finalize(name)
+    return True
+
+
+class _Handler(BaseHTTPRequestHandler):
+    """POST /work: a worker hands in its last block and gets the next. GET /status: progress."""
+
+    timeout = 10  # the server answers one request at a time: a stalled client must not block it
+
+    def do_POST(self):
         try:
-            fd = os.open(claims / str(cid), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            return False
-        os.write(fd, f"{me} {socket.gethostname()} {time.time()}\n".encode())
-        os.close(fd)
-        with open(journal, "a") as f:
-            f.write(f"{cid}\n")
-        return True
+            message = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        except (TypeError, ValueError):
+            return self._reply(400, {"error": "bad request"})
+        if message.get("token") != self.server.token:
+            return self._reply(403, {"error": "wrong token"})
+        self._reply(200, self.server.state.answer(message))
 
-    def run(cid):
-        gi, r, n_runs = int(col["graph_idx"][cid]), float(col["r"][cid]), int(col["n_runs"][cid])
-        if graph["idx"] != gi:
-            graph.update(idx=gi, W=read_csr(z, gi))
-        t0, cpu0 = time.time(), time.process_time()
-        res = simulate(graph["W"], [1], [r], n_runs, sim["max_steps"], int(col["seed"][cid]),
-                       sim["update_rule"], bool(col["skip_null_steps"][cid]))
-        t1, cpu1 = time.time(), time.process_time()
-        if sim["keep_runs"]:
-            runs = pd.DataFrame({k: res[k] for k in ("winner", "steps", "n_changes")})
-            _write_parquet(runs, batch / "runs" / f"{cid}.parquet")
-        summary = summarize(res).assign(
-            chunk_id=cid, graph_idx=gi, hash=col["hash"][cid], r=r, job=job, index=index,
-            host=socket.gethostname(), start=t0, end=t1, cpu=cpu1 - cpu0,
-        )
-        _write_parquet(summary, results / f"{cid}.parquet")  # its existence means "done"
-        _log(f"chunk {cid}: graph {gi} r={r} {n_runs} runs in {t1 - t0:.1f}s")
+    def do_GET(self):
+        if parse_qs(urlparse(self.path).query).get("token") != [self.server.token]:
+            return self._reply(403, {"error": "wrong token"})
+        self._reply(200, self.server.state.status())
 
-    # A requeued job (preemption) comes back with the same id and index: finish what it claimed.
-    if journal.exists():
-        for cid in map(int, journal.read_text().split()):
-            if not (results / f"{cid}.parquet").exists():
-                run(cid)
+    def _reply(self, code, value):
+        body = json.dumps(value).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
-    n = len(chunks)
-    pos = (index - 1) * n // n_workers  # staggered starts: each worker stays on its own graphs
-    done = 0
+    def log_message(self, *args):
+        pass  # a line per request would bury the progress log
+
+
+class _Dispatcher:
+    """What the dispatcher knows about a run. Per cell: the run ranges not yet handed out (todo), and
+    the runs done with the seconds they took (for block sizes). Plus the blocks out (in_flight)."""
+
+    def __init__(self, name):
+        run = load_run(name)
+        self.cells = cells(run, pd.read_parquet(zoo_dir(run["zoo"]) / "graphs.parquet"))
+        self.cell_rows = self.cells.to_dict("records")
+        self.engine = {key: run[key] for key in ("update_rule", "engine", "max_steps")}
+        self.results = run_dir(name) / "results.jsonl"
+        self.todo = {cell: [[0, int(row["n_runs"])]] for cell, row in enumerate(self.cell_rows)}
+        self.runs_done = np.zeros(len(self.cells), dtype=np.int64)
+        self.seconds = np.zeros(len(self.cells))
+        self.last_size = np.ones(len(self.cells), dtype=np.int64)
+        self.in_flight = {}  # block id -> {"cell", "block", "worker", "deadline"}
+        self.next_id = 0
+        self.worker_cell = {}
+        self.waiting = set()
+        self.last_seen = {}
+        self.started = self.last_request = time.time()
+        self._replay()
+        # cells() lists the largest N first, and pop() takes from the end
+        self.unstarted = [cell for cell in reversed(range(len(self.cells))) if self.runs_done[cell] == 0]
+
+    def _replay(self):
+        """Resume: the runs in results.jsonl are done; every other run of each cell is still to do."""
+        blocks, partial = _read_results(self.results)
+        if partial:  # drop the half-written line, so the next appended line starts on a line of its own
+            text = self.results.read_text()
+            self.results.write_text(text[:text.rfind("\n") + 1])
+        done = defaultdict(list)
+        for block in blocks:
+            done[block["cell_idx"]].append((block["start"], block["stop"]))
+            self._count(block["cell_idx"], block["stop"] - block["start"], block["seconds"])
+        for cell, ranges in done.items():
+            todo, cursor, n_runs = [], 0, int(self.cell_rows[cell]["n_runs"])
+            for start, stop in sorted(ranges):
+                if start > cursor:
+                    todo.append([cursor, start])
+                cursor = max(cursor, stop)
+            if cursor < n_runs:
+                todo.append([cursor, n_runs])
+            if todo:
+                self.todo[cell] = todo
+            else:
+                del self.todo[cell]
+
+    def _count(self, cell, runs, seconds):
+        self.runs_done[cell] += runs
+        self.seconds[cell] += seconds
+
+    def complete(self):
+        return not self.todo and not self.in_flight
+
+    def answer(self, message):
+        """A worker's request: record its finished block, then give it the next one, or tell it to
+        wait (blocks are out that may need handing out again) or to stop."""
+        worker = message["worker"]
+        self.last_request = self.last_seen[worker] = time.time()
+        if message.get("result"):
+            self._accept(message["result"], worker, message.get("host", ""))
+        self.expire()
+        cell = self._choose(worker)
+        if cell is not None:
+            self.waiting.discard(worker)
+            return {"block": self._issue(cell, worker)}
+        if self.in_flight and (worker in self.waiting or len(self.waiting) < RESERVE_WORKERS):
+            self.waiting.add(worker)
+            return {"wait": 30}
+        self.waiting.discard(worker)
+        return {"stop": True}
+
+    def _accept(self, result, worker, host):
+        """Appends a finished block to results.jsonl. A block no longer out (it went out again after
+        its deadline) is ignored: the other copy gives the same totals."""
+        out = self.in_flight.pop(result["block_id"], None)
+        if out is None:
+            return
+        block = out["block"]
+        line = {"cell_idx": out["cell"], "start": block["start"], "stop": block["stop"], "worker": worker,
+                "host": host, "seconds": result["seconds"], "received": time.time(),
+                "rows": result["rows"], "hist": result["hist"], "extremes": result["extremes"]}
+        with self.results.open("a") as file:
+            file.write(json.dumps(line) + "\n")
+        self._count(out["cell"], block["stop"] - block["start"], result["seconds"])
+
+    def expire(self):
+        """Puts the runs of blocks past their deadline back into their cell's todo, for another worker."""
+        now = time.time()
+        for block_id in [i for i, out in self.in_flight.items() if out["deadline"] < now]:
+            out = self.in_flight.pop(block_id)
+            block = out["block"]
+            bisect.insort(self.todo.setdefault(out["cell"], []), [block["start"], block["stop"]])
+            _log(f"block {block_id} (cell {out['cell']}, runs {block['start']} to {block['stop']}, worker "
+                 f"{out['worker']}) passed its deadline: out again")
+
+    def _choose(self, worker):
+        """The cell of a worker's next block: its current one (the graph is loaded), else the unstarted
+        cell with the largest N, else the cell with the most work left."""
+        current = self.worker_cell.get(worker)
+        if current in self.todo:
+            return current
+        while self.unstarted:
+            cell = self.unstarted.pop()
+            if cell in self.todo:
+                return cell
+        return max(self.todo, key=self._work_left, default=None)
+
+    def _work_left(self, cell):
+        """Seconds of runs still to hand out. A cell without a finished block ranks first: its first
+        run has not even finished yet."""
+        if not self.runs_done[cell]:
+            return math.inf
+        return sum(stop - start for start, stop in self.todo[cell]) * self.seconds[cell] / self.runs_done[cell]
+
+    def _issue(self, cell, worker):
+        """Hands out a cell's first runs still to do: one run while its speed is unknown, then about
+        BLOCK_SECONDS of runs, at most 4x the cell's largest block so far, so a few lucky fast runs
+        cannot make one block huge."""
+        if self.runs_done[cell]:
+            per_run = self.seconds[cell] / self.runs_done[cell]
+            size = int(min(4 * self.last_size[cell], max(1, BLOCK_SECONDS / max(per_run, 1e-9))))
+            expected = size * per_run
+        else:
+            size, expected = 1, 0
+        todo = self.todo[cell]
+        start, stop = todo[0][0], min(todo[0][1], todo[0][0] + size)
+        todo[0][0] = stop
+        if todo[0][0] == todo[0][1]:
+            todo.pop(0)
+        if not todo:
+            del self.todo[cell]
+        self.last_size[cell] = max(self.last_size[cell], stop - start)
+        row = self.cell_rows[cell]
+        block = {"id": self.next_id, "graph_idx": int(row["graph_idx"]), "n_nodes": int(row["n_nodes"]),
+                 "r": float(row["r"]), "cell_seed": int(row["seed"]), "start": start, "stop": stop, **self.engine}
+        self.in_flight[self.next_id] = {"cell": cell, "block": block, "worker": worker,
+                                        "deadline": time.time() + max(MIN_DEADLINE, 10 * expected)}
+        self.next_id += 1
+        self.worker_cell[worker] = cell
+        return block
+
+    def status(self):
+        now = time.time()
+        return {"runs_done": int(self.runs_done.sum()), "runs_total": int(self.cells["n_runs"].sum()),
+                "cells_done": int((self.runs_done == self.cells["n_runs"].to_numpy()).sum()),
+                "cells_total": len(self.cells), "blocks_out": len(self.in_flight),
+                "workers_last_minute": sum(now - seen < 60 for seen in self.last_seen.values()),
+                "elapsed_seconds": round(now - self.started)}
+
+
+def _read_results(path):
+    """The blocks in results.jsonl, and whether its last line was half-written (a crash during the
+    write): that line is left out. Any other bad line raises."""
+    text = path.read_text() if path.exists() else ""
+    complete = text[:text.rfind("\n") + 1]
+    return [json.loads(line) for line in complete.splitlines()], len(complete) < len(text)
+
+
+# --- worker ------------------------------------------------------------------------------------------
+
+
+def _address(name, wait=0):
+    """The live dispatcher's URL and token, waiting up to `wait` seconds for it to start."""
+    path = run_dir(name) / "dispatcher.json"
+    give_up = time.time() + wait
+    while not path.exists() and time.time() < give_up:
+        time.sleep(1)
+    info = json.loads(path.read_text())
+    return f"http://{info['ip']}:{info['port']}", info["token"]
+
+
+def _ask(url, message):
+    """POSTs a message to the dispatcher and returns its answer. Retries for 5 minutes (a busy or
+    restarting dispatcher), then returns None."""
+    body = json.dumps(message).encode()
+    give_up = time.time() + 300
     while True:
-        claimed = set(os.listdir(claims))  # one listing per chunk instead of a failed open per id
-        free = next((c for c in itertools.chain(range(pos, n), range(pos)) if str(c) not in claimed), None)
-        if free is None:
-            break
-        if claim(free):
-            run(free)
-            done += 1
-            pos = free + 1
-    _log(f"worker {me}: no chunks left, ran {done}")
+        try:
+            request = Request(f"{url}/work", data=body, headers={"Content-Type": "application/json"})
+            with urlopen(request, timeout=60) as response:
+                return json.loads(response.read())
+        except OSError:  # refused, timed out, or an HTTP error
+            if time.time() > give_up:
+                return None
+            time.sleep(5)
 
 
-def finalize(batch):
-    """Verifies the batch and writes the report. Returns 1 if a check FAILed."""
-    batch = batch_path(batch)
-    plan = load_plan(batch / "plan.json")
-    sim = plan["sim"]
-    chunks = pd.read_parquet(batch / "chunks.parquet")
-    graphs = pd.read_parquet(batch / "graphs.parquet")
-    props = pd.read_parquet(batch / "properties.parquet").drop(columns="n_nodes")  # graphs has it
-    graphs = graphs.merge(props, on="hash", validate="one_to_one")
-    report = batch / "report"
-    report.mkdir(exist_ok=True)
-    have = sorted(int(p.stem) for p in (batch / "results").glob("*.parquet"))
-    res = pd.read_parquet(batch / "results") if have else pd.DataFrame(columns=["chunk_id"])
-    checks = []
+def worker(name):
+    """Asks the dispatcher for blocks and simulates them until it says stop. Returns 1 if the
+    dispatcher stopped answering."""
+    url, token = _address(name, wait=600)
+    me = f"{os.environ.get('LSB_JOBID', 'local')}.{os.environ.get('LSB_JOBINDEX', os.getpid())}"
+    host, zoo = socket.gethostname(), load_run(name)["zoo"]
+    graph_idx = W = result = None
+    while True:
+        answer = _ask(url, {"token": token, "worker": me, "host": host, "result": result})
+        if answer is None:
+            return 1
+        if "stop" in answer:
+            return 0
+        result = None
+        if "wait" in answer:
+            time.sleep(answer["wait"])
+            continue
+        block = answer["block"]
+        if block["graph_idx"] != graph_idx:  # a worker gets its cell's blocks in a row: keep the graph
+            graph_idx, W = block["graph_idx"], read_graph(zoo, block["graph_idx"])
+        result = {"block_id": block["id"], **run_block(W, block)}
 
-    def check(ok, name, good, bad, level="FAIL"):
-        checks.append({"status": "OK" if ok else level, "check": name, "message": good if ok else bad})
 
-    missing = sorted(set(chunks.chunk_id) - set(have))
-    claimed = {int(p.name) for p in (batch / "claims").glob("*")} if (batch / "claims").exists() else set()
-    orphans = [c for c in missing if c in claimed]
-    check(not missing, "chunks", f"all {len(chunks)} chunks have results",
-          f"{len(missing)} of {len(chunks)} chunks have no result ({len(orphans)} claimed: running, or "
-          f"their job died). Run `status`, then `resume` once no worker is alive. First: {missing[:10]}")
-    planned = sum(s["count"] for s in plan["specs"])
-    check(len(graphs) == planned, "graphs", f"{planned} graphs built",
-          f"{len(graphs)} graphs built, plan asked for {planned} (duplicates dropped)", level="WARN")
-    tmp = list((batch / "results").glob(".*.tmp"))
-    check(not tmp, "partial_writes", "no partial result files",
-          f"{len(tmp)} partial result files, from jobs killed while writing", level="WARN")
+def run_block(W, block):
+    """Simulates one block: one engine call per start node (runs sorted by start node), then the
+    block's exact totals (engine.summarize_block) and the seconds the engine took."""
+    seeds, start_nodes = block_inputs(block["cell_seed"], block["n_nodes"], block["start"], block["stop"])
+    order = np.argsort(start_nodes, kind="stable")
+    nodes, first = np.unique(start_nodes[order], return_index=True)
+    engine = ENGINES[block["engine"]]
+    started = time.time()
+    parts = []
+    for node, node_seeds in zip(nodes, np.split(seeds[order], first[1:])):
+        initial = np.zeros(block["n_nodes"], dtype=bool)
+        initial[node] = True
+        parts.append(engine(W, initial, block["r"], node_seeds, block["update_rule"], block["max_steps"]))
+    seconds = time.time() - started
+    runs = {key: np.concatenate([part[key] for part in parts]) for key in ("outcome", "steps", "n_changes")}
+    return {**summarize_block(start_nodes[order], runs["outcome"], runs["steps"], runs["n_changes"]),
+            "seconds": seconds}
 
-    if have:
-        per_cell = res.groupby(["graph_idx", "r"])["count"].sum().rename("count")
-        expected = repeats_per_cell(sim, graphs).set_index(["graph_idx", "r"])["n_repeats"]
-        wrong = expected.to_frame().join(per_cell)
-        wrong = wrong[wrong["count"] != wrong["n_repeats"]]
-        check(wrong.empty, "repeats", f"every (graph, r) has its planned runs ({repeats_label(sim)})",
-              f"{len(wrong)} (graph, r) cells do not have their planned runs ({repeats_label(sim)})")
-        check(res["hash"].isin(graphs["hash"]).all(), "hashes", "every result joins graphs.parquet",
-              "results with a hash missing from graphs.parquet")
-        n_cens = int(res.loc[res.winner == CENSORED, "count"].sum())
-        check(n_cens == 0, "censored", "no run hit max_steps",
-              f"{n_cens:,} runs hit max_steps={sim['max_steps']:,} (censored, not extinct): "
-              "mean times of those cells are biased low", level="WARN")
-        cells, hists = _aggregate(res, graphs)
-        _write_parquet(cells, report / "results.parquet")
-        _write_parquet(hists, report / "histograms.parquet")
-        timing = res.drop_duplicates("chunk_id")[["chunk_id", "graph_idx", "r", "job", "index", "host",
-                                                   "start", "end", "cpu"]]
-        steps = res.assign(steps=res["count"] * res["steps_mean"], changes=res["count"] * res["changes_mean"])
-        timing = timing.merge(steps.groupby("chunk_id")[["steps", "changes", "count"]].sum().reset_index(),
-                              on="chunk_id")
-        timing = timing.merge(graphs[["graph_idx", "factory", "n_nodes"]], on="graph_idx")
-        _write_parquet(timing, report / "chunk_timing.parquet")
-        _speed_report(batch, timing)
 
-    worst = "FAIL" if any(c["status"] == "FAIL" for c in checks) else (
-        "WARN" if any(c["status"] == "WARN" for c in checks) else "OK")
-    (report / "verification.json").write_text(json.dumps({"overall": worst, "checks": checks}, indent=2))
-    text = [f"VERIFICATION {batch.name}: {worst}"] + [f"[{c['status']:<4}] {c['check']:<15} {c['message']}"
-                                                     for c in checks]
+# --- report ------------------------------------------------------------------------------------------
+
+
+def _mean_sd(count, total, squares):
+    """Mean and SD (n - 1 denominator) from exact integer sums. The subtraction is done in integers,
+    so it cannot cancel catastrophically. NaN where undefined."""
+    mean = total / count if count else math.nan
+    sd = math.sqrt((count * squares - total * total) / (count * (count - 1))) if count > 1 else math.nan
+    return mean, sd
+
+
+def _wilson(k, n, z=1.96):
+    """Wilson 95% interval of a proportion k / n."""
+    if not n:
+        return math.nan, math.nan
+    p = k / n
+    centre = (p + z**2 / (2 * n)) / (1 + z**2 / n)
+    half = z / (1 + z**2 / n) * math.sqrt(p * (1 - p) / n + z**2 / (4 * n**2))
+    return centre - half, centre + half
+
+
+def _check(ok, name, good, bad, level="FAIL"):
+    return {"status": "OK" if ok else level, "check": name, "message": good if ok else bad}
+
+
+def finalize(name):
+    """Writes a run's report from results.jsonl alone: totals summed exactly per (cell, start node,
+    outcome), then means, SDs and checks. Properties join if the zoo has them by now. Returns 1 if a
+    check FAILed."""
+    run = load_run(name)
+    graphs = pd.read_parquet(zoo_dir(run["zoo"]) / "graphs.parquet")
+    table = cells(run, graphs)
+    graph_idx, r_value = table["graph_idx"].to_numpy(), table["r"].to_numpy()
+    blocks, partial = _read_results(run_dir(name) / "results.jsonl")
+
+    totals = defaultdict(lambda: [0] * 5)  # (cell, node, outcome): count, steps, steps^2, changes, changes^2
+    hists = defaultdict(lambda: [0] * HIST_BINS)  # (cell, outcome)
+    extremes = {}  # (cell, outcome): [min steps, max steps]
+    ranges = defaultdict(list)  # cell: (start, stop) of its blocks
+    for block in blocks:
+        cell = block["cell_idx"]
+        ranges[cell].append((block["start"], block["stop"]))
+        for node, outcome, *values in block["rows"]:
+            total = totals[cell, node, outcome]
+            for i, value in enumerate(values):
+                total[i] += value
+        for outcome, steps_bin, count in block["hist"]:
+            hists[cell, outcome][steps_bin] += count
+        for outcome, low, high in block["extremes"]:
+            known = extremes.get((cell, outcome), [low, high])
+            extremes[cell, outcome] = [min(known[0], low), max(known[1], high)]
+    by_cell = defaultdict(lambda: [0] * 5)  # (cell, outcome), summed over start nodes
+    by_node = defaultdict(dict)  # (cell, node): {outcome: totals}
+    for (cell, node, outcome), total in totals.items():
+        by_cell[cell, outcome] = [a + b for a, b in zip(by_cell[cell, outcome], total)]
+        by_node[cell, node][outcome] = total
+
+    rows = []
+    for cell in range(len(table)):
+        fixed, extinct, censored = (by_cell[cell, code] for code in (FIXED, EXTINCT, CENSORED))
+        n = fixed[0] + extinct[0] + censored[0]
+        fixation_time, fixation_time_sd = _mean_sd(*fixed[:3])
+        extinction_time, extinction_time_sd = _mean_sd(*extinct[:3])
+        changes_fixed, changes_fixed_sd = _mean_sd(fixed[0], fixed[3], fixed[4])
+        changes_extinct, changes_extinct_sd = _mean_sd(extinct[0], extinct[3], extinct[4])
+        lo, hi = _wilson(fixed[0], n)
+        rows.append({
+            "graph_idx": graph_idx[cell], "r": r_value[cell], "n": n,
+            "n_fixed": fixed[0], "n_extinct": extinct[0], "n_censored": censored[0],
+            # over all runs: censored runs count as not fixed (see n_censored)
+            "fixation_prob": fixed[0] / n if n else math.nan, "fixation_prob_lo": lo, "fixation_prob_hi": hi,
+            # times are means over the runs with that outcome: mean_fixation_time is conditional on fixation
+            "mean_fixation_time": fixation_time, "fixation_time_sd": fixation_time_sd,
+            "mean_fixation_time_se": fixation_time_sd / math.sqrt(fixed[0]) if fixed[0] else math.nan,
+            "mean_extinction_time": extinction_time, "extinction_time_sd": extinction_time_sd,
+            "changes_mean_given_fixed": changes_fixed, "changes_sd_given_fixed": changes_fixed_sd,
+            "changes_mean_given_extinct": changes_extinct, "changes_sd_given_extinct": changes_extinct_sd,
+        })
+    node_rows = []
+    for (cell, node), outcomes in sorted(by_node.items()):
+        fixed = outcomes.get(FIXED, [0] * 5)
+        n = sum(total[0] for total in outcomes.values())
+        fixation_time, fixation_time_sd = _mean_sd(*fixed[:3])
+        node_rows.append({
+            "graph_idx": graph_idx[cell], "r": r_value[cell], "start_node": node, "n": n, "n_fixed": fixed[0],
+            "n_extinct": outcomes.get(EXTINCT, [0])[0], "n_censored": outcomes.get(CENSORED, [0])[0],
+            "fixation_prob": fixed[0] / n, "mean_fixation_time": fixation_time, "fixation_time_sd": fixation_time_sd,
+            "mean_fixation_time_se": fixation_time_sd / math.sqrt(fixed[0]) if fixed[0] else math.nan,
+        })
+
+    report = run_dir(name) / "report"
+    graph_columns = graphs.drop(columns=["node_start", "indptr_start", "entry_start"])
+    results = pd.DataFrame(rows).merge(graph_columns, on="graph_idx")
+    properties = zoo_dir(run["zoo"]) / "properties.parquet"
+    if properties.exists():  # graphs.parquet already has n_nodes and n_edges
+        results = results.merge(pd.read_parquet(properties).drop(columns=["n_nodes", "n_edges"]), on="hash", how="left")
+    _write_parquet(results, report / "results.parquet")
+    node_columns = ["graph_idx", "r", "start_node", "n", "n_fixed", "n_extinct", "n_censored", "fixation_prob",
+                    "mean_fixation_time", "fixation_time_sd", "mean_fixation_time_se"]
+    _write_parquet(pd.DataFrame(node_rows, columns=node_columns).merge(graphs[["graph_idx", "hash"]], on="graph_idx"),
+                   report / "nodes.parquet")
+    _write_parquet(pd.DataFrame([
+        {"graph_idx": graph_idx[cell], "r": r_value[cell], "outcome": outcome, "steps_min": extremes[cell, outcome][0],
+         "steps_max": extremes[cell, outcome][1], "steps_hist": counts}
+        for (cell, outcome), counts in sorted(hists.items())
+    ], columns=["graph_idx", "r", "outcome", "steps_min", "steps_max", "steps_hist"]).merge(
+        graphs[["graph_idx", "hash"]], on="graph_idx"), report / "histograms.parquet")
+    keys = ("cell_idx", "start", "stop", "worker", "host", "seconds", "received")
+    _write_parquet(pd.DataFrame([{key: block[key] for key in keys} for block in blocks], columns=list(keys)),
+                   report / "blocks.parquet")
+
+    n_runs = table["n_runs"].to_numpy()
+    bad = []
+    for cell in range(len(table)):
+        spans = sorted(ranges[cell])
+        tiled = bool(spans) and [s for s, _ in spans] == [0] + [e for _, e in spans[:-1]] and spans[-1][1] == n_runs[cell]
+        if not tiled or sum(by_cell[cell, code][0] for code in (FIXED, EXTINCT, CENSORED)) != n_runs[cell]:
+            bad.append(cell)
+    n_censored = sum(by_cell[cell, CENSORED][0] for cell in range(len(table)))
+    checks = [
+        _check(not bad, "runs", f"every cell has exactly its runs, each once ({n_runs.sum():,} runs)",
+               f"{len(bad)} of {len(table)} cells miss runs or have some twice (first: {bad[:5]}): resume the run"),
+        _check(not n_censored, "censored", "no run hit max_steps",
+               f"{n_censored:,} runs hit max_steps={run['max_steps']:,} (censored, not extinct): those cells' "
+               "mean times are biased low", level="WARN"),
+        _check(not partial, "results", "results.jsonl ends with a whole line",
+               "results.jsonl ends with half a line (a crash during a write); it was left out", level="WARN"),
+    ]
+    overall = next((level for level in ("FAIL", "WARN") if any(c["status"] == level for c in checks)), "OK")
+    _write_json(report / "verification.json", {"overall": overall, "checks": checks})
+    text = [f"VERIFICATION {name}: {overall}"] + [f"[{c['status']:<4}] {c['check']:<9} {c['message']}" for c in checks]
     (report / "verification.txt").write_text("\n".join(text) + "\n")
     print("\n".join(text), flush=True)
-    return int(worst == "FAIL")
+    _write_json(report / "speed.json", _speed(blocks))
+    return int(overall == "FAIL")
 
 
-def _aggregate(res, graphs):
-    """One row per (graph, r): fixation_prob with a Wilson 95% interval, and mean/sd of steps and
-    n_changes conditional on the outcome, merged across chunks exactly (Chan et al.)."""
-    key = ["graph_idx", "r", "winner"]
-    g = res.assign(s_sum=res["count"] * res["steps_mean"], c_sum=res["count"] * res["changes_mean"])
-    tot = g.groupby(key).agg(count=("count", "sum"), s_sum=("s_sum", "sum"), c_sum=("c_sum", "sum"),
-                             steps_min=("steps_min", "min"), steps_max=("steps_max", "max"))
-    tot["steps_mean"] = tot["s_sum"] / tot["count"]
-    tot["changes_mean"] = tot["c_sum"] / tot["count"]
-    g = g.join(tot[["steps_mean", "changes_mean"]], on=key, rsuffix="_all")
-    g["s_m2"] = g["steps_m2"] + g["count"] * (g["steps_mean"] - g["steps_mean_all"]) ** 2
-    g["c_m2"] = g["changes_m2"] + g["count"] * (g["changes_mean"] - g["changes_mean_all"]) ** 2
-    m2 = g.groupby(key)[["s_m2", "c_m2"]].sum()
-    tot["steps_sd"] = np.sqrt(m2["s_m2"] / (tot["count"] - 1).clip(lower=1))
-    tot["changes_sd"] = np.sqrt(m2["c_m2"] / (tot["count"] - 1).clip(lower=1))
-
-    codes, groups = pd.factorize(pd.MultiIndex.from_frame(res[key]))
-    hist = np.zeros((len(groups), HIST_BINS), dtype=np.uint64)
-    np.add.at(hist, codes, np.vstack(res["steps_hist"].to_numpy()).astype(np.uint64))
-    hists = pd.DataFrame(list(groups), columns=key).assign(steps_hist=list(hist))
-
-    wide = tot.reset_index()
-    cells = wide.groupby(["graph_idx", "r"])["count"].sum().rename("n").reset_index()
-    for label, code in (("fixed", 0), ("extinct", WILD_TYPE), ("censored", CENSORED)):
-        part = wide[wide.winner == code].set_index(["graph_idx", "r"])
-        cells = cells.join(part["count"].rename(f"n_{label}"), on=["graph_idx", "r"])
-        if label != "censored":
-            # times are means over the runs with this outcome only, e.g. conditional on fixation
-            outcome = "fixation" if label == "fixed" else "extinction"
-            names = {"steps_mean": f"mean_{outcome}_time", "steps_sd": f"{outcome}_time_sd",
-                     "changes_mean": f"changes_mean_given_{label}", "changes_sd": f"changes_sd_given_{label}"}
-            cells = cells.join(part[list(names)].rename(columns=names), on=["graph_idx", "r"])
-    for col in ("n_fixed", "n_extinct", "n_censored"):
-        cells[col] = cells[col].fillna(0).astype(np.int64)
-    n, z = cells["n"], 1.96
-    p = cells["n_fixed"] / n
-    cells["fixation_prob"] = p  # over all runs; censored runs count as not fixed, see n_censored
-    centre = (p + z**2 / (2 * n)) / (1 + z**2 / n)
-    half = z / (1 + z**2 / n) * np.sqrt(p * (1 - p) / n + z**2 / (4 * n**2))
-    cells["fixation_prob_lo"], cells["fixation_prob_hi"] = centre - half, centre + half
-    cells["mean_fixation_time_se"] = cells["fixation_time_sd"] / np.sqrt(cells["n_fixed"])
-    return cells.merge(graphs, on="graph_idx"), hists
+def _speed(blocks):
+    """How the run went: workers, CPU hours, wall hours from the first block's start to the last
+    block's arrival, and the spread of block lengths."""
+    if not blocks:
+        return {}
+    seconds = np.array([block["seconds"] for block in blocks])
+    received = np.array([block["received"] for block in blocks])
+    return {"workers": len({block["worker"] for block in blocks}), "blocks": len(blocks),
+            "cpu_hours": seconds.sum() / 3600, "wall_hours": (received.max() - (received - seconds).min()) / 3600,
+            "block_seconds_p10_p50_p90_max": np.percentile(seconds, [10, 50, 90, 100]).round(2).tolist()}
 
 
-def _speed_report(batch, t):
-    subs = batch / "submissions.json"
-    submitted = json.loads(subs.read_text())[0]["time"] if subs.exists() else None
-    t = t.assign(wall=t["end"] - t["start"])
-    per_worker = t.groupby(["job", "index"]).agg(first=("start", "min"), last=("end", "max"),
-                                                 busy=("wall", "sum"), chunks=("chunk_id", "count"))
-    makespan = t["end"].max() - t["start"].min()
-    speed = {
-        "workers": len(per_worker),
-        "chunks": len(t),
-        "queue_wait_s": None if submitted is None else t["start"].min() - submitted,
-        "makespan_s": makespan,
-        "cpu_hours": t["cpu"].sum() / 3600,
-        "utilization": per_worker["busy"].sum() / (len(per_worker) * makespan) if makespan else None,
-        "tail_s": t["end"].max() - per_worker["last"].min(),
-        "chunk_wall_s": t["wall"].quantile([0.1, 0.5, 0.9, 1.0]).round(2).tolist(),
-        "steps_per_cpu_s": t["steps"].sum() / t["cpu"].sum(),
-        "steps_per_cpu_s_by_factory": (t.groupby("factory")["steps"].sum()
-                                       / t.groupby("factory")["cpu"].sum()).round(0).to_dict(),
-    }
-    (batch / "report" / "speed.json").write_text(json.dumps(speed, indent=2) + "\n")
-    lines = [
-        f"SPEED {batch.name}",
-        f"  {speed['workers']} workers ran {speed['chunks']} chunks, {speed['cpu_hours']:.2f} CPU hours",
-        f"  makespan {makespan / 3600:.2f} h, utilization {speed['utilization']:.0%}, "
-        f"tail {speed['tail_s'] / 60:.1f} min (last finish after the first worker went idle)",
-        f"  chunk wall time p10/p50/p90/max: {speed['chunk_wall_s']} s",
-        f"  {speed['steps_per_cpu_s'] / 1e6:.0f}M Moran steps per CPU second",
-    ]
-    if submitted is not None:
-        lines.insert(2, f"  queue wait before the first chunk: {speed['queue_wait_s'] / 60:.1f} min")
-    (batch / "report" / "speed.txt").write_text("\n".join(lines) + "\n")
-    print("\n".join(lines), flush=True)
-
-
-def _duration(seconds):
-    m, s = divmod(int(seconds), 60)
-    h, m = divmod(m, 60)
-    d, h = divmod(h, 24)
-    return f"{d}d {h}h {m:02d}m" if d else f"{h}h {m:02d}m" if h else f"{m}m {s:02d}s"
-
-
-def _bar(done, claimed, n, width=50):
-    """'#' done, '>' claimed but not done, '.' not started. ASCII so `watch` renders it."""
-    n_done, n_claimed = done * width // n, claimed * width // n
-    return "[" + "#" * n_done + ">" * (n_claimed - n_done) + "." * (width - n_claimed) + "]"
-
-
-def status(batch):
-    batch = batch_path(batch)
-    if not (batch / "chunks.parquet").exists():
-        print(f"{batch.name}: not prepared yet")
-    else:
-        n = len(pd.read_parquet(batch / "chunks.parquet", columns=["chunk_id"]))
-        done = list((batch / "results").glob("*.parquet")) if (batch / "results").exists() else []
-        claimed = len(os.listdir(batch / "claims")) if (batch / "claims").exists() else 0
-        print(f"{batch.name}: {len(done)}/{n} chunks done, {claimed - len(done)} running or orphaned, "
-              f"{n - claimed} not started")
-        print(f"  {_bar(len(done), claimed, n)} {len(done) / n:.1%}")
-        if done:
-            elapsed = max(time.time() - min(p.stat().st_mtime for p in done), 1)
-            if len(done) < n:
-                left = (n - len(done)) * elapsed / len(done)
-                finish = time.strftime("%a %H:%M", time.localtime(time.time() + left))
-                print(f"  rough ETA {_duration(left)}, around {finish} (rate over the last {_duration(elapsed)})")
-    subs = batch / "submissions.json"
-    if subs.exists():
-        ids = [str(v) for s in json.loads(subs.read_text()) for k, v in s.items() if k != "time" and k != "n_workers"]
-        out = subprocess.run(["bjobs", "-noheader", "-o", "jobid stat", *ids], text=True, capture_output=True)
-        states = pd.Series([line.split()[1] for line in out.stdout.splitlines() if len(line.split()) == 2])
-        print("  LSF:", states.value_counts().to_dict() if len(states) else "no jobs known to bjobs")
-
-
-def resume(batch, n_workers=None, local=False):
-    """Releases claims held by jobs that are no longer alive and reruns what is missing."""
-    batch = batch_path(batch)
-    plan = load_plan(batch / "plan.json")
-    n = len(pd.read_parquet(batch / "chunks.parquet", columns=["chunk_id"]))
-    done = {p.stem for p in (batch / "results").glob("*.parquet")}
-    alive = set() if local else _alive_jobs()
-    released = 0
-    for path in (batch / "claims").glob("*"):
-        owner = " ".join(path.read_text().split()[:2])
-        if path.name not in done and owner not in alive:
-            path.unlink()
-            released += 1
-    missing = n - len(done)
-    print(f"{batch.name}: {missing} chunks missing, released {released} dead claims")
-    if not missing:
-        return finalize(batch)
-    k = min(n_workers or plan["lsf"]["n_workers"], missing)
-    if local:
-        return _run_local(batch, k)
-    workers, final = _submit_workers(batch, plan, k)
-    _record_submission(batch, workers=workers, finalize=final, n_workers=k)
-
-
-def load_report(batch):
-    """The finished report of a batch. Raises if finalize has not written it yet."""
-    report = batch_path(batch) / "report"
+def load_report(name):
+    """A finished run's report. Raises if finalize has not written it."""
+    report = run_dir(name) / "report"
     if not (report / "verification.json").exists():
-        raise FileNotFoundError(f"no report in {report}: run `python -m moran_graphs.hpc finalize {batch}`")
-    return {
-        "verification": json.loads((report / "verification.json").read_text()),
-        "speed": json.loads((report / "speed.json").read_text()),
-        "results": pd.read_parquet(report / "results.parquet"),
-        "histograms": pd.read_parquet(report / "histograms.parquet"),
-        "chunk_timing": pd.read_parquet(report / "chunk_timing.parquet"),
-    }
+        raise FileNotFoundError(f"no report in {report}: python -m moran_graphs.hpc finalize {name}")
+    return {"verification": json.loads((report / "verification.json").read_text()),
+            "speed": json.loads((report / "speed.json").read_text()),
+            **{table: pd.read_parquet(report / f"{table}.parquet") for table in ("results", "nodes", "histograms", "blocks")}}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    sub = parser.add_subparsers(dest="cmd", required=True)
-    p = sub.add_parser("submit")
-    p.add_argument("plan")
-    p.add_argument("--dry-run", action="store_true")
-    p.add_argument("--local", action="store_true", help="run the whole chain here, no LSF")
-    for cmd in ("prepare", "properties", "finalize", "status"):
-        sub.add_parser(cmd).add_argument("batch")
-    p = sub.add_parser("worker")
-    p.add_argument("batch")
-    p.add_argument("--n-workers", type=int, required=True)
-    p.add_argument("--index", type=int, help="default: $LSB_JOBINDEX")
-    p = sub.add_parser("resume")
-    p.add_argument("batch")
-    p.add_argument("--n-workers", type=int)
-    p.add_argument("--local", action="store_true")
+    commands = parser.add_subparsers(dest="command", required=True)
+    for command in ("zoo", "run", "resume"):
+        p = commands.add_parser(command)
+        p.add_argument("name")
+        p.add_argument("--local", action="store_true", help="run here instead of submitting LSF jobs")
+        p.add_argument("--queue", default="gsla-cpu")
+        if command != "zoo":
+            p.add_argument("--workers", type=int, required=True)
+            p.add_argument("--memory-mb", type=int, default=WORKER_MEMORY_MB, help="per worker")
+    for command in ("status", "finalize", "build-zoo", "properties-zoo", "dispatcher", "worker"):
+        commands.add_parser(command).add_argument("name")
     a = parser.parse_args()
-
-    if a.cmd == "submit":
-        sys.exit(submit(a.plan, a.dry_run, a.local) or 0)
-    if a.cmd == "prepare":
-        prepare(a.batch)
-    elif a.cmd == "properties":
-        compute_properties(a.batch)
-    elif a.cmd == "worker":
-        worker(a.batch, a.n_workers, a.index)
-    elif a.cmd == "finalize":
-        sys.exit(finalize(a.batch))
-    elif a.cmd == "status":
-        status(a.batch)
-    elif a.cmd == "resume":
-        sys.exit(resume(a.batch, a.n_workers, a.local) or 0)
+    if a.command == "zoo":
+        submit_zoo(a.name, a.local, a.queue)
+    elif a.command == "run":
+        submit_run(a.name, a.workers, a.local, a.queue, a.memory_mb)
+    elif a.command == "resume":
+        resume(a.name, a.workers, a.local, a.queue, a.memory_mb)
+    elif a.command == "status":
+        status(a.name)
+    elif a.command == "finalize":
+        sys.exit(finalize(a.name))
+    elif a.command == "build-zoo":
+        write_zoo_graphs(a.name)
+    elif a.command == "properties-zoo":
+        compute_zoo_properties(a.name)
+    elif a.command == "dispatcher":
+        sys.exit(0 if dispatcher(a.name) else 1)
+    elif a.command == "worker":
+        sys.exit(worker(a.name))
 
 
 if __name__ == "__main__":

@@ -95,10 +95,12 @@ Failures:
   the same [start, stop). A late duplicate answer is ignored: it would be identical anyway.
 - When nothing is left to hand out but blocks are in flight, up to 4 asking workers are told to wait
   (for re-issued blocks); the rest are told to stop.
-- If the dispatcher dies, workers retry for a few minutes and exit. `resume` starts a new dispatcher:
-  it reads `results.jsonl` and hands out every run range not in it.
-- When every cell is complete, the dispatcher runs finalize, kills worker array elements that never
-  started, and exits.
+- If the dispatcher dies, workers retry for 5 minutes and exit. `resume` starts a new dispatcher:
+  it reads `results.jsonl` (dropping a half-written last line) and hands out every run not in it.
+- With work left, no block out and no worker asking for 3 hours (or, with `--local`, once every
+  worker has exited), the dispatcher gives up and leaves the rest to `resume`.
+- When every cell is complete, the dispatcher kills the run's worker array (pending elements would
+  find no one to ask), runs finalize and exits.
 
 ## Commands
 
