@@ -1,55 +1,95 @@
+"""The engine contract: simulate(W, initial, r, seeds, update_rule, max_steps) -> per-run arrays.
+
+Every engine in ENGINES has this signature and these outcome codes, so a run can name any of them.
+Run k of a call uses seeds[k] alone: splitting the seeds over several calls gives identical runs.
+"""
+
+from functools import partial
+
 import numpy as np
-import pandas as pd
 import scipy.sparse as sp
 
 from moran_graphs import _engine
 
-WILD_TYPE = -1
-CENSORED = -2
+FIXED, EXTINCT, CENSORED = 1, 0, -1  # CENSORED: max_steps reached, never counted as extinct
 HIST_BINS = 257  # 4 bins per doubling of steps + 1, enough for any uint64
 
 
-def simulate(
-    W, n_mutants, fitness, n_repeats, max_steps, seed, update_rule="Bd", skip_null_steps=False
-):
-    """Runs a multi-type Moran process n_repeats times.
-
-    W[i, j] is the weight of edge i -> j (i can place offspring on j), e.g.
-    PopulationGraph.csr(). The wild type has fitness 1; mutant type k
-    starts on n_mutants[k] uniformly random nodes and has fitness fitness[k].
-
-    Returns per-run arrays: winner (int8: k, WILD_TYPE, or CENSORED if max_steps was
-    hit), steps (uint64, Moran steps), n_changes (uint64, steps in which a node changed
-    type; steps - n_changes are the null steps), and censored.
-    update_rule="dB" raises NotImplementedError.
-
-    skip_null_steps=True simulates only steps between two different types and draws the
-    number of skipped steps, so results have the same distribution, usually much faster.
-    """
-    W = sp.csr_array(W, dtype=np.float64, copy=True)
-    W.sum_duplicates()  # the engine assumes one entry per edge
-    W.eliminate_zeros()  # so an all-ones W takes the engine's unweighted fast path
+def _checked(W, initial, r, seeds):
+    """W as a float64 CSR without duplicate entries (copied only when it is not one already, since
+    a worker calls this thousands of times per block), and the arrays as the engines need them."""
+    W = sp.csr_array(W, dtype=np.float64)
+    if not W.has_canonical_format:
+        W = W.copy()
+        W.sum_duplicates()
     n = W.shape[0]
     if W.shape != (n, n) or (W.data < 0).any():
         raise ValueError("W must be square with non-negative weights")
-    if len(n_mutants) != len(fitness) or len(fitness) > 127:
-        raise ValueError("need one fitness per mutant type, at most 127 types")
-    if sum(n_mutants) > n or min(fitness, default=0) < 0:
-        raise ValueError("more mutants than nodes, or negative fitness")
+    initial = np.ascontiguousarray(initial)
+    if initial.dtype != np.bool_ or initial.shape != (n,):
+        raise ValueError("initial must be a bool array of length N")
+    if initial.all() or not initial.any():
+        raise ValueError("initial must contain at least one mutant and one wild type")
+    seeds = np.ascontiguousarray(seeds)
+    if seeds.dtype != np.uint64 or seeds.ndim != 1:
+        raise ValueError("seeds must be a 1-D uint64 array")
+    if r < 0:
+        raise ValueError("r must be non-negative")
+    return W, initial, seeds
 
-    winner, steps, n_changes = _engine.simulate(
-        W.indptr.astype(np.int32, copy=False),
-        W.indices.astype(np.int32, copy=False),
-        W.data,
-        list(n_mutants),
-        [float(f) for f in fitness],
-        update_rule,
-        skip_null_steps,
-        n_repeats,
-        max_steps,
-        seed,
+
+def simulate(W, initial, r, seeds, update_rule="Bd", max_steps=10**10, skip_null_steps=False):
+    """Runs the Moran process once per seed, every run from `initial`, on the Rust engine.
+
+    W[i, j] is the weight of edge i -> j (i can place offspring on j). initial[i] is True where node i
+    starts as a mutant, with fitness r; the wild type has fitness 1. Returns per-run arrays: outcome
+    (FIXED, EXTINCT, or CENSORED when max_steps is reached), steps (Moran steps, including those that
+    change nothing) and n_changes (steps in which a node changed type).
+
+    skip_null_steps=True (Bd only) draws the number of steps that change nothing instead of
+    simulating them: the same distribution, but different numbers from the same seeds.
+    """
+    W, initial, seeds = _checked(W, initial, r, seeds)
+    outcome, steps, n_changes = _engine.simulate(
+        W.indptr.astype(np.int32, copy=False), W.indices.astype(np.int32, copy=False), W.data,
+        initial, float(r), update_rule, skip_null_steps, seeds, int(max_steps),
     )
-    return {"winner": winner, "steps": steps, "n_changes": n_changes, "censored": winner == CENSORED}
+    return {"outcome": outcome, "steps": steps, "n_changes": n_changes}
+
+
+def simulate_python(W, initial, r, seeds, update_rule="Bd", max_steps=10**10):
+    """The same contract in plain Python, Bd only: slow, the reference for checking other engines on
+    small graphs. Bd: a reproducer drawn by fitness places its offspring on a node drawn by its W row;
+    a reproducer without out-edges of positive weight wastes the step."""
+    W, initial, seeds = _checked(W, initial, r, seeds)
+    if update_rule != "Bd":
+        raise NotImplementedError("the Python engine implements Bd only")
+    n = W.shape[0]
+    outcome = np.empty(len(seeds), dtype=np.int8)
+    steps = np.empty(len(seeds), dtype=np.uint64)
+    n_changes = np.empty(len(seeds), dtype=np.uint64)
+    for k, seed in enumerate(seeds):
+        rng = np.random.default_rng(seed)
+        mutant = initial.copy()
+        step = changes = 0
+        while 0 < mutant.sum() < n and step < max_steps:
+            step += 1
+            fitness = np.where(mutant, r, 1.0)
+            parent = rng.choice(n, p=fitness / fitness.sum())
+            row = slice(W.indptr[parent], W.indptr[parent + 1])
+            weights = W.data[row]
+            if weights.sum() == 0:
+                continue
+            child = W.indices[row][rng.choice(len(weights), p=weights / weights.sum())]
+            if mutant[child] != mutant[parent]:
+                mutant[child] = mutant[parent]
+                changes += 1
+        outcome[k] = FIXED if mutant.all() else EXTINCT if not mutant.any() else CENSORED
+        steps[k], n_changes[k] = step, changes
+    return {"outcome": outcome, "steps": steps, "n_changes": n_changes}
+
+
+ENGINES = {"rust": simulate, "rust-skip": partial(simulate, skip_null_steps=True), "python": simulate_python}
 
 
 def steps_bin(steps):
@@ -57,24 +97,25 @@ def steps_bin(steps):
     return np.floor(4 * np.log2(np.asarray(steps, dtype=np.float64) + 1)).astype(np.int64)
 
 
-def summarize(res):
-    """One row per winner value: count, mean and M2 (sum of squared deviations) of steps
-    and n_changes, min/max steps, and a histogram of steps. Mean and M2 let chunks be
-    combined exactly later (Chan et al.), without keeping the runs."""
-    rows = []
-    for w in np.unique(res["winner"]):
-        mask = res["winner"] == w
-        steps, changes = res["steps"][mask], res["n_changes"][mask]
-        s, c = steps.astype(np.float64), changes.astype(np.float64)
-        rows.append({
-            "winner": int(w),
-            "count": int(mask.sum()),
-            "steps_mean": s.mean(),
-            "steps_m2": ((s - s.mean()) ** 2).sum(),
-            "steps_min": int(steps.min()),
-            "steps_max": int(steps.max()),
-            "changes_mean": c.mean(),
-            "changes_m2": ((c - c.mean()) ** 2).sum(),
-            "steps_hist": np.bincount(steps_bin(steps), minlength=HIST_BINS).astype(np.uint32),
-        })
-    return pd.DataFrame(rows)
+def summarize_block(start_nodes, outcome, steps, n_changes):
+    """Exact integer totals of a block's runs, as JSON-ready lists:
+    rows: [start node, outcome, count, steps_sum, steps_sq_sum, changes_sum, changes_sq_sum]
+    hist: [outcome, steps_bin, count] for every non-empty bin
+    extremes: [outcome, steps_min, steps_max]
+    Squares of step counts overflow int64, so the sums are Python ints, which never overflow; sums do
+    not depend on the order blocks are added in, so merged totals are exact and reproducible."""
+    order = np.lexsort((outcome, start_nodes))
+    nodes, codes, steps = np.asarray(start_nodes)[order], np.asarray(outcome)[order], np.asarray(steps)[order]
+    big_steps, big_changes = steps.astype(object), np.asarray(n_changes)[order].astype(object)
+    first = np.flatnonzero(np.r_[True, (nodes[1:] != nodes[:-1]) | (codes[1:] != codes[:-1])])
+    counts = np.diff(np.r_[first, len(nodes)])
+    sums = [np.add.reduceat(x, first) for x in (big_steps, big_steps**2, big_changes, big_changes**2)]
+    rows = [[int(nodes[i]), int(codes[i]), int(count), *(int(s) for s in group)]
+            for i, count, *group in zip(first, counts, *sums)]
+    hist, extremes = [], []
+    for code in np.unique(codes):
+        code_steps = steps[codes == code]
+        bins = np.bincount(steps_bin(code_steps))
+        hist += [[int(code), int(b), int(bins[b])] for b in np.flatnonzero(bins)]
+        extremes.append([int(code), int(code_steps.min()), int(code_steps.max())])
+    return {"rows": rows, "hist": hist, "extremes": extremes}

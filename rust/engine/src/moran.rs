@@ -1,28 +1,29 @@
-//! Multi-type Moran process on a weighted, possibly directed graph.
+//! Moran process on a weighted, possibly directed graph.
 //!
 //! W[i, j] > 0 means i can place offspring on j. Type 0 is the wild type (fitness 1);
-//! mutant type k is type k + 1 internally and reported as k.
+//! type 1 is the mutant (fitness r).
 
 use std::ops::Range;
 
-pub const WILD_TYPE: i8 = -1;
-pub const CENSORED: i8 = -2;
+pub const EXTINCT: i8 = 0;
+pub const FIXED: i8 = 1;
+pub const CENSORED: i8 = -1;
 
-/// One run: winner (mutant k, WILD_TYPE or CENSORED), Moran steps, and n_changes, the
+/// One run: outcome, Moran steps, and n_changes, the
 /// steps in which a node changed type. Both engines give all three the same distribution.
 type Outcome = (i8, u64, u64);
 
 /// Outcomes of all runs, one column each, so they map straight onto numpy arrays.
 #[derive(Default)]
 pub struct Runs {
-    pub winner: Vec<i8>,
+    pub outcome: Vec<i8>,
     pub steps: Vec<u64>,
     pub n_changes: Vec<u64>,
 }
 
 impl Runs {
-    fn push(&mut self, (winner, steps, n_changes): Outcome) {
-        self.winner.push(winner);
+    fn push(&mut self, (outcome, steps, n_changes): Outcome) {
+        self.outcome.push(outcome);
         self.steps.push(steps);
         self.n_changes.push(n_changes);
     }
@@ -180,8 +181,7 @@ impl Population {
         Population { kind: vec![0; n], pools: vec![Vec::new(); n_types], slot: vec![0; n] }
     }
 
-    /// Everyone wild type, then each mutant type on distinct uniformly random nodes.
-    fn place(&mut self, n_mutants: &[u32], rng: &mut Rng) {
+    fn place(&mut self, initial: &[bool]) {
         let n = self.kind.len();
         self.kind.fill(0);
         for pool in &mut self.pools {
@@ -189,10 +189,9 @@ impl Population {
         }
         self.pools[0].extend(0..n as u32);
         self.slot.iter_mut().enumerate().for_each(|(i, s)| *s = i as u32);
-        for (k, &count) in n_mutants.iter().enumerate() {
-            for _ in 0..count {
-                let node = self.pools[0][rng.below(self.pools[0].len())];
-                self.set(node as usize, k as u8 + 1);
+        for (node, &mutant) in initial.iter().enumerate() {
+            if mutant {
+                self.set(node, 1);
             }
         }
     }
@@ -221,7 +220,7 @@ impl Population {
 fn run(adj: &Adj, rule: Rule, fitness: &[f64], pop: &mut Population, rng: &mut Rng, max_steps: u64) -> Outcome {
     let n = pop.kind.len();
     if let Some(t) = pop.fixed() {
-        return (t as i8 - 1, 0, 0);
+        return (if t == 1 { FIXED } else { EXTINCT }, 0, 0);
     }
     let mut changes = 0;
     for step in 1..=max_steps {
@@ -268,7 +267,7 @@ fn run(adj: &Adj, rule: Rule, fitness: &[f64], pop: &mut Population, rng: &mut R
             pop.set(target, t);
             changes += 1;
             if pop.pools[t as usize].len() == n {
-                return (t as i8 - 1, step, changes);
+                return (if t == 1 { FIXED } else { EXTINCT }, step, changes);
             }
         }
     }
@@ -427,7 +426,7 @@ impl Active {
 fn run_skipping(out: &Adj, act: &mut Active, fitness: &[f64], pop: &mut Population, rng: &mut Rng, max_steps: u64) -> Outcome {
     let n = pop.kind.len();
     if let Some(t) = pop.fixed() {
-        return (t as i8 - 1, 0, 0);
+        return (if t == 1 { FIXED } else { EXTINCT }, 0, 0);
     }
     act.reset(out, fitness, &pop.kind);
     let (mut steps, mut changes) = (0u64, 0u64);
@@ -451,44 +450,45 @@ fn run_skipping(out: &Adj, act: &mut Active, fitness: &[f64], pop: &mut Populati
         pop.set(target, t);
         changes += 1;
         if pop.pools[t as usize].len() == n {
-            return (t as i8 - 1, steps, changes);
+            return (if t == 1 { FIXED } else { EXTINCT }, steps, changes);
         }
         act.flip(target, old, out, fitness, &pop.kind);
     }
 }
 
-/// `n_repeats` independent runs on the CSR graph (indptr, indices, weights).
-/// Mutant type k (at most 127 types) starts on n_mutants[k] random nodes with fitness[k].
+/// One run per seed on the CSR graph, each from `initial` (true = mutant, fitness r). Run k uses
+/// its own generator, Rng::new(seeds[k]), so its result depends only on its seed: splitting the
+/// seeds over several calls gives identical runs.
 /// `skip_null` (Bd only) uses `run_skipping`: same output distribution, fewer steps simulated.
 #[allow(clippy::too_many_arguments)]
 pub fn simulate(
     indptr: &[i32],
     indices: &[i32],
     weights: &[f64],
-    n_mutants: &[u32],
-    fitness: &[f64],
+    initial: &[bool],
+    r: f64,
     rule: Rule,
     skip_null: bool,
-    n_repeats: usize,
+    seeds: &[u64],
     max_steps: u64,
-    seed: u64,
 ) -> Runs {
     assert!(!skip_null || matches!(rule, Rule::Bd), "null-step skipping is Bd only");
     let adj = Adj::new(indptr, indices, weights, matches!(rule, Rule::Db));
-    let fitness: Vec<f64> = std::iter::once(1.0).chain(fitness.iter().copied()).collect();
+    let fitness = [1.0, r];
     let mut pop = Population::new(indptr.len() - 1, fitness.len());
-    let mut rng = Rng::new(seed);
     let mut runs = Runs::default();
     if skip_null {
         let mut act = Active::new(&adj, indptr, indices, weights);
-        for _ in 0..n_repeats {
-            pop.place(n_mutants, &mut rng);
+        for &seed in seeds {
+            let mut rng = Rng::new(seed);
+            pop.place(initial);
             runs.push(run_skipping(&adj, &mut act, &fitness, &mut pop, &mut rng, max_steps));
         }
     } else {
         let adj = if matches!(rule, Rule::Bd) { adj.cumulative() } else { adj };
-        for _ in 0..n_repeats {
-            pop.place(n_mutants, &mut rng);
+        for &seed in seeds {
+            let mut rng = Rng::new(seed);
+            pop.place(initial);
             runs.push(run(&adj, rule, &fitness, &mut pop, &mut rng, max_steps));
         }
     }
@@ -529,11 +529,19 @@ mod tests {
     const BD: [Engine; 2] = [(Rule::Bd, false), (Rule::Bd, true)];
     const ALL: [Engine; 3] = [(Rule::Bd, false), (Rule::Bd, true), (Rule::Db, false)];
 
-    /// Fraction of runs won by mutant type 0, asserting nothing was censored.
-    fn rho((p, i, w): &(Vec<i32>, Vec<i32>, Vec<f64>), r: f64, (rule, skip): Engine, repeats: usize) -> f64 {
-        let winner = simulate(p, i, w, &[1], &[r], rule, skip, repeats, 1_000_000, 42).winner;
-        assert!(winner.iter().all(|&x| x != CENSORED));
-        winner.iter().filter(|&&x| x == 0).count() as f64 / repeats as f64
+    fn initial(n: usize, mutant: usize) -> Vec<bool> {
+        (0..n).map(|i| i == mutant).collect()
+    }
+
+    fn seeds(n: usize, seed: u64) -> Vec<u64> {
+        (0..n).map(|i| seed + i as u64).collect()
+    }
+
+    /// Fraction of runs fixed by a single mutant on node `mutant`, asserting nothing was censored.
+    fn fixation_prob((p, i, w): &(Vec<i32>, Vec<i32>, Vec<f64>), mutant: usize, r: f64, (rule, skip): Engine, repeats: usize) -> f64 {
+        let outcome = simulate(p, i, w, &initial(p.len() - 1, mutant), r, rule, skip, &seeds(repeats, 42), 1_000_000).outcome;
+        assert!(outcome.iter().all(|&x| x != CENSORED));
+        outcome.iter().filter(|&&x| x == FIXED).count() as f64 / repeats as f64
     }
 
     fn assert_close(got: f64, want: f64, repeats: usize) {
@@ -546,7 +554,7 @@ mod tests {
         let (n, r, reps) = (10, 2.0_f64, 20_000);
         let want = (1.0 - 1.0 / r) / (1.0 - r.powi(-(n as i32)));
         for e in BD {
-            assert_close(rho(&csr(n, &complete(n)), r, e, reps), want, reps);
+            assert_close(fixation_prob(&csr(n, &complete(n)), 0, r, e, reps), want, reps);
         }
     }
 
@@ -556,28 +564,40 @@ mod tests {
         let cycle: Vec<_> = (0..n).map(|i| (i, (i + 1) % n)).collect();
         let want = (1.0 - 1.0 / r) / (1.0 - r.powi(-(n as i32)));
         for e in BD {
-            assert_close(rho(&csr(n, &cycle), r, e, reps), want, reps);
+            assert_close(fixation_prob(&csr(n, &cycle), 0, r, e, reps), want, reps);
         }
     }
 
-    // Undirected star whose leaf -> hub edges weigh 0 acts as the directed star, so
-    // rho = 1/5. Ignoring weights would give the undirected star's much larger rho.
+    /// Every run from `mutant` must end in `expected`, for every engine.
+    fn assert_always(graph: &(Vec<i32>, Vec<i32>, Vec<f64>), mutant: usize, expected: i8) {
+        let (p, i, w) = graph;
+        for (rule, skip) in ALL {
+            let outcome = simulate(p, i, w, &initial(p.len() - 1, mutant), 3.0, rule, skip, &seeds(200, 3), 1_000_000).outcome;
+            assert!(outcome.iter().all(|&x| x == expected), "mutant on {mutant}: expected {expected}");
+        }
+    }
+
+    // Undirected star whose leaf -> hub edges weigh 0 acts as the directed star: a mutant hub
+    // always fixes and a mutant leaf never spreads. Ignoring weights would let leaves reproduce.
     #[test]
     fn zero_weight_edges_are_never_used() {
         let (p, i, mut w) = csr(5, &undirected(&star(5)));
         for k in 0..w.len() {
             w[k] = if (p[0] as usize..p[1] as usize).contains(&k) { i[k] as f64 } else { 0.0 };
         }
-        for e in ALL {
-            assert_close(rho(&(p.clone(), i.clone(), w.clone()), 3.0, e, 20_000), 0.2, 20_000);
-        }
+        let graph = (p, i, w);
+        assert_always(&graph, 0, FIXED);
+        assert_always(&graph, 1, EXTINCT);
     }
 
+    // Neutral drift: exactly one start node's lineage takes over, so the fixation
+    // probabilities from all start nodes sum to 1 on any graph, also where they differ (star).
     #[test]
-    fn neutral_rho_is_one_over_n() {
-        let star = undirected(&star(6));
+    fn neutral_fixation_probs_sum_to_one() {
+        let star = csr(6, &undirected(&star(6)));
         for e in ALL {
-            assert_close(rho(&csr(6, &star), 1.0, e, 20_000), 1.0 / 6.0, 20_000);
+            let mean = (0..6).map(|m| fixation_prob(&star, m, 1.0, e, 10_000)).sum::<f64>() / 6.0;
+            assert_close(mean, 1.0 / 6.0, 60_000);
         }
     }
 
@@ -585,34 +605,50 @@ mod tests {
     // whatever r is. Reading W in the wrong direction would never fix (censored).
     #[test]
     fn directed_star_fixes_only_from_hub() {
-        for e in ALL {
-            assert_close(rho(&csr(5, &star(5)), 3.0, e, 20_000), 0.2, 20_000);
-        }
+        let graph = csr(5, &star(5));
+        assert_always(&graph, 0, FIXED);
+        assert_always(&graph, 1, EXTINCT);
     }
 
     #[test]
     fn zero_fitness_mutant_never_wins() {
         let (p, i, w) = csr(10, &complete(10));
         for skip in [false, true] {
-            let winner = simulate(&p, &i, &w, &[3, 2], &[0.0, 1.5], Rule::Bd, skip, 5_000, 1_000_000, 7).winner;
-            assert!(winner.iter().all(|&x| x == WILD_TYPE || x == 1));
+            let outcome = simulate(&p, &i, &w, &initial(10, 0), 0.0, Rule::Bd, skip, &seeds(5_000, 7), 1_000_000).outcome;
+            assert!(outcome.iter().all(|&x| x == EXTINCT));
         }
     }
 
     #[test]
     fn censored_when_max_steps_hit() {
         let (p, i, w) = csr(50, &complete(50));
+        let two_mutants: Vec<bool> = (0..50).map(|node| node < 2).collect(); // absorbing takes >= 2 steps
         for skip in [false, true] {
-            let runs = simulate(&p, &i, &w, &[2], &[1.0], Rule::Bd, skip, 100, 1, 0);
-            assert!(runs.winner.iter().all(|&x| x == CENSORED));
+            let runs = simulate(&p, &i, &w, &two_mutants, 1.0, Rule::Bd, skip, &seeds(100, 0), 1);
+            assert!(runs.outcome.iter().all(|&x| x == CENSORED));
             assert!(runs.steps.iter().zip(&runs.n_changes).all(|(&s, &c)| s == 1 && c <= 1));
         }
     }
 
-    /// (steps, n_changes) of the runs that ended with `winner`.
-    fn ending_in(runs: &Runs, winner: i8) -> (Vec<u64>, Vec<u64>) {
+    #[test]
+    fn splitting_seeds_preserves_runs() {
+        let (p, i, w) = csr(8, &complete(8));
+        let initial = initial(8, 0);
+        let seeds = seeds(40, 99);
+        for (rule, skip) in ALL {
+            let whole = simulate(&p, &i, &w, &initial, 1.7, rule, skip, &seeds, 100_000);
+            let first = simulate(&p, &i, &w, &initial, 1.7, rule, skip, &seeds[..17], 100_000);
+            let second = simulate(&p, &i, &w, &initial, 1.7, rule, skip, &seeds[17..], 100_000);
+            assert_eq!(whole.outcome, first.outcome.iter().chain(&second.outcome).copied().collect::<Vec<_>>());
+            assert_eq!(whole.steps, first.steps.iter().chain(&second.steps).copied().collect::<Vec<_>>());
+            assert_eq!(whole.n_changes, first.n_changes.iter().chain(&second.n_changes).copied().collect::<Vec<_>>());
+        }
+    }
+
+    /// (steps, n_changes) of the runs that ended with `outcome`.
+    fn ending_in(runs: &Runs, outcome: i8) -> (Vec<u64>, Vec<u64>) {
         let keep = |col: &[u64]| -> Vec<u64> {
-            runs.winner.iter().zip(col).filter(|(w, _)| **w == winner).map(|(_, &x)| x).collect()
+            runs.outcome.iter().zip(col).filter(|(w, _)| **w == outcome).map(|(_, &x)| x).collect()
         };
         (keep(&runs.steps), keep(&runs.n_changes))
     }
@@ -663,8 +699,8 @@ mod tests {
         );
         println!("{:<42} {:>13} {:>21} {:>19}", "", "plain / skip", "plain / skip", "plain / skip");
         for (name, (p, i, w), r) in graphs {
-            let [plain, skip] = [false, true].map(|s| simulate(&p, &i, &w, &[1], &[r], Rule::Bd, s, reps, 1 << 40, 11));
-            for (ending, who) in [("fixation", 0), ("extinction", WILD_TYPE)] {
+            let [plain, skip] = [false, true].map(|s| simulate(&p, &i, &w, &initial(p.len() - 1, 0), r, Rule::Bd, s, &seeds(reps, 11), 1 << 40));
+            for (ending, who) in [("fixation", FIXED), ("extinction", EXTINCT)] {
                 let ((sa, ca), (sb, cb)) = (ending_in(&plain, who), ending_in(&skip, who));
                 let limit = 1.95 * ((sa.len() + sb.len()) as f64 / (sa.len() * sb.len()) as f64).sqrt();
                 let (ks_steps, ks_changes) = (ks(&sa, &sb), ks(&ca, &cb));
@@ -674,7 +710,7 @@ mod tests {
                 );
                 assert!(ks_steps < limit && ks_changes < limit, "{name}, {ending}: distributions differ");
             }
-            let (pa, pb) = [&plain, &skip].map(|x| x.winner.iter().filter(|&&w| w == 0).count() as f64 / reps as f64).into();
+            let (pa, pb) = [&plain, &skip].map(|x| x.outcome.iter().filter(|&&w| w == FIXED).count() as f64 / reps as f64).into();
             let se = (2.0 * pa * (1.0 - pa) / reps as f64).sqrt();
             assert!((pa - pb).abs() < 4.0 * se, "{name}: rho {pa} vs {pb}");
         }

@@ -1,0 +1,77 @@
+import numpy as np
+import pandas as pd
+import pytest
+
+from moran_graphs import plan
+from moran_graphs.PopulationGraph import PopulationGraph
+
+
+def test_recipe_validation():
+    result = plan.recipe(PopulationGraph.complete_graph, n_nodes=5)
+    assert result["factory"] == "complete_graph"
+    with pytest.raises(ValueError):
+        plan.recipe("missing", n_nodes=5)
+    with pytest.raises(TypeError):
+        plan.recipe(PopulationGraph.complete_graph, nodes=5)
+    with pytest.raises(ValueError):
+        plan.recipe(PopulationGraph.complete_graph, count=0, n_nodes=5)
+    with pytest.raises(ValueError):
+        plan.recipe(PopulationGraph.complete_graph, count=2, n_nodes=5)
+
+
+def test_frozen_files_and_graph_readers(tmp_path, monkeypatch):
+    monkeypatch.setattr(plan, "DATA_ROOT", tmp_path)
+    recipes = [
+        plan.recipe(PopulationGraph.complete_graph, n_nodes=5),
+        plan.recipe(PopulationGraph.cycle_graph, n_nodes=6),
+        plan.recipe(PopulationGraph.star_graph, n_nodes=7),
+        plan.recipe(PopulationGraph.random_graph, count=3, n_nodes=8, n_edges=10),
+    ]
+    zoo = plan.make_zoo("tiny", recipes, seed=12)
+    plan.save_zoo(zoo)
+    with pytest.raises(FileExistsError):
+        plan.save_zoo(zoo)
+    plan.write_zoo_graphs("tiny")
+    metadata = pd.read_parquet(plan.zoo_dir("tiny") / "graphs.parquet")
+    assert len(metadata) == 6
+    built = plan.build_zoo(zoo)
+    for index, record in enumerate(built):
+        np.testing.assert_array_equal(plan.read_graph("tiny", index).toarray(), record["graph"].csr().toarray())
+        G = record["graph"].graph
+        want = [G.nodes[node].get("pos", (np.nan, np.nan)) for node in G.nodes()]
+        np.testing.assert_array_equal(plan.read_positions("tiny", index), np.array(want, dtype=float))
+    assert sorted(p.name for p in (plan.zoo_dir("tiny") / "graphs").iterdir()) == [
+        "data.npy", "indices.npy", "indptr.npy", "positions.npy"]
+    plan.compute_zoo_properties("tiny")
+    props = pd.read_parquet(plan.zoo_dir("tiny") / "properties.parquet")
+    assert sorted(props["hash"]) == sorted(metadata["hash"])
+
+
+def test_seeds_and_cells():
+    first = plan.cell_seed(1, "a" * 64, 1.1)
+    assert first == plan.cell_seed(1, "a" * 64, 1.1)
+    assert first != plan.cell_seed(2, "a" * 64, 1.1)
+    assert first != plan.cell_seed(1, "b" * 64, 1.1)
+    assert first != plan.cell_seed(1, "a" * 64, 1.2)
+
+    seeds, nodes = plan.block_inputs(first, 7, 0, 21)
+    split_seeds = np.concatenate([plan.block_inputs(first, 7, 0, 10)[0], plan.block_inputs(first, 7, 10, 21)[0]])
+    split_nodes = np.concatenate([plan.block_inputs(first, 7, 0, 10)[1], plan.block_inputs(first, 7, 10, 21)[1]])
+    np.testing.assert_array_equal(seeds, split_seeds)
+    np.testing.assert_array_equal(nodes, split_nodes)
+    for window in range(3):
+        assert sorted(nodes[7 * window:7 * (window + 1)].tolist()) == list(range(7))
+
+    graphs = pd.DataFrame({"graph_idx": [0, 1], "hash": ["a" * 64, "b" * 64], "n_nodes": [7, 5]})
+    run = plan.make_run("run", "tiny", [1.1, 1.2], 10, 3)
+    result = plan.cells(run, graphs)
+    assert result["n_runs"].tolist() == [14, 14, 10, 10]
+    assert result["n_nodes"].tolist() == [7, 7, 5, 5]
+
+
+def test_run_is_frozen(tmp_path, monkeypatch):
+    monkeypatch.setattr(plan, "DATA_ROOT", tmp_path)
+    run = plan.make_run("run", "tiny", [1.1], 10, 3)
+    plan.save_run(run)
+    with pytest.raises(FileExistsError):
+        plan.save_run(run)

@@ -14,13 +14,12 @@ mod python {
         indptr: PyReadonlyArray1<'py, i32>,
         indices: PyReadonlyArray1<'py, i32>,
         weights: PyReadonlyArray1<'py, f64>,
-        n_mutants: Vec<u32>,
-        fitness: Vec<f64>,
+        initial: PyReadonlyArray1<'py, bool>,
+        r: f64,
         update_rule: &str,
         skip_null_steps: bool,
-        n_repeats: usize,
+        seeds: PyReadonlyArray1<'py, u64>,
         max_steps: u64,
-        seed: u64,
     ) -> PyResult<(Bound<'py, PyArray1<i8>>, Bound<'py, PyArray1<u64>>, Bound<'py, PyArray1<u64>>)> {
         let rule = match update_rule {
             "Bd" => Rule::Bd,
@@ -30,13 +29,13 @@ mod python {
             _ => return Err(PyValueError::new_err("update_rule must be 'Bd' or 'dB'")),
         };
         let (indptr, indices, weights) = (indptr.as_slice()?, indices.as_slice()?, weights.as_slice()?);
+        let (initial, seeds) = (initial.as_slice()?, seeds.as_slice()?);
         let runs = py.detach(|| {
             moran::simulate(
-                indptr, indices, weights, &n_mutants, &fitness, rule, skip_null_steps, n_repeats, max_steps,
-                seed,
+                indptr, indices, weights, initial, r, rule, skip_null_steps, seeds, max_steps,
             )
         });
-        Ok((runs.winner.into_pyarray(py), runs.steps.into_pyarray(py), runs.n_changes.into_pyarray(py)))
+        Ok((runs.outcome.into_pyarray(py), runs.steps.into_pyarray(py), runs.n_changes.into_pyarray(py)))
     }
 
     #[pymodule]
