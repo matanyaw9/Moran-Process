@@ -166,10 +166,26 @@ def _live_status(name):
         return None
 
 
+def _dispatcher_state(name):
+    """LSF state (PEND, RUN, DONE, EXIT) of the run's latest dispatcher job; None after a --local
+    launch, before any launch, or on a computer without LSF."""
+    path = run_dir(name) / "submissions.json"
+    launches = json.loads(path.read_text()) if path.exists() else []
+    if not launches or "dispatcher" not in launches[-1]:
+        return None
+    try:
+        out = subprocess.run(["bjobs", "-noheader", "-o", "stat", launches[-1]["dispatcher"]],
+                             capture_output=True, text=True)
+    except FileNotFoundError:  # no bjobs here
+        return None
+    return out.stdout.strip() or None
+
+
 def status(name):
+    """One line: waiting in the LSF queue, running (with progress), done, or stopped."""
     live = _live_status(name)
     if live is not None:
-        print(f"{name}: {live['runs_done']:,} of {live['runs_total']:,} runs "
+        print(f"{name}: running, {live['runs_done']:,} of {live['runs_total']:,} runs "
               f"({live['runs_done'] / live['runs_total']:.1%}), {live['cells_done']:,} of {live['cells_total']:,} "
               f"cells done, {live['blocks_out']} blocks out, {live['workers_last_minute']} workers in the last "
               f"minute, {live['elapsed_seconds'] / 60:.0f} min elapsed")
@@ -177,7 +193,20 @@ def status(name):
     run = load_run(name)
     total = cells(run, pd.read_parquet(zoo_dir(run["zoo"]) / "graphs.parquet"))["n_runs"].sum()
     done = sum(block["stop"] - block["start"] for block in _read_results(run_dir(name) / "results.jsonl")[0])
-    print(f"{name}: no dispatcher answering; {done:,} of {total:,} runs in results.jsonl")
+    verification = run_dir(name) / "report" / "verification.json"
+    state = _dispatcher_state(name)
+    if done == total and verification.exists():
+        overall = json.loads(verification.read_text())["overall"]
+        print(f"{name}: done, all {total:,} runs, verification {overall}; report in {verification.parent}")
+    elif state == "PEND":
+        print(f"{name}: waiting in the LSF queue for the dispatcher to start; {done:,} of {total:,} runs so far")
+    elif state == "RUN":
+        doing = "writing the report" if done == total else "the dispatcher is starting"
+        print(f"{name}: {doing}; {done:,} of {total:,} runs")
+    elif done == total:
+        print(f"{name}: all {total:,} runs are in but there is no report: python -m moran_graphs.hpc finalize {name}")
+    else:
+        print(f"{name}: stopped with {done:,} of {total:,} runs: python -m moran_graphs.hpc resume {name} --workers K")
 
 
 # --- dispatcher --------------------------------------------------------------------------------------
