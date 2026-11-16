@@ -444,12 +444,12 @@ class PopulationGraph:
                 center = np.array([main_rod_x + (j + 1) * c_spacing, y_base])
                 pos[c_node] = center
 
-                lamellae = [f"r{i}u{j}_{m}" for m in range(n_up)] + [
+                lamella_nodes = [f"r{i}u{j}_{m}" for m in range(n_up)] + [
                     f"r{i}d{j}_{m}" for m in range(n_down)
                 ]
-                for node_id, offset in zip(lamellae, up_offsets + down_offsets):
+                for node_id, offset in zip(lamella_nodes, up_offsets + down_offsets):
                     pos[node_id] = center + offset
-                nx.add_star(G, [c_node, *lamellae])
+                nx.add_star(G, [c_node, *lamella_nodes])
 
             nx.add_path(G, c_nodes)  # Linear filament
 
