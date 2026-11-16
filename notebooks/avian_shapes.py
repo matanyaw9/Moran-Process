@@ -30,7 +30,7 @@ def _(mo):
     k = 4 ... 10, so N = 2^k + 3 (19 to 1027) and `n_parabronchi` runs over every power of two
     (56 shapes), each undirected and directed. Each undirected shape has 100 random graphs of
     its own N and E. Reads only the report written by `hpc finalize` (`load` raises if it is
-    missing); nothing here simulates. How a batch ran is in `report.py`.
+    missing); nothing here simulates. How a run went is in `report.py`.
 
     Mean times are conditional on fixation. `fixation_prob` counts censored runs (hit
     `max_steps`) as not fixed; the verification report says if there were any.
@@ -69,7 +69,7 @@ def _(mo):
 
 @app.cell
 def _(LABELS):
-    BATCHES = ["2026-10-25-avian-shape-sweep"]
+    RUNS = ["2026-10-25-avian-shape-sweep"]
     R_VALUES = [1.1]  # the figures need exactly one
     # any two of "n_nodes", "n_parabronchi", "l_parabronchi"; N = n x l + 3 fixes the third
     X = "n_parabronchi"  # x axis of the lines, columns of the heatmaps
@@ -90,7 +90,7 @@ def _(LABELS):
          ("mean_fixation_time_over_undirected", "mean fixation time, directed / undirected", "log"),
          ("mean_fixation_time_over_random", f"{LABELS['mean_fixation_time_over_random']}, directed", "log")],
     ]
-    return BATCHES, BY, DIRECTED_PANELS, R_VALUES, UNDIRECTED_PANELS, X
+    return RUNS, BY, DIRECTED_PANELS, R_VALUES, UNDIRECTED_PANELS, X
 
 
 @app.cell
@@ -120,8 +120,8 @@ def _(mo):
 
 
 @app.cell
-def _(BATCHES, R_VALUES, json, load, pd):
-    _all, hists = load(BATCHES)
+def _(RUNS, R_VALUES, json, load, pd):
+    _all, hists = load(RUNS)
     results = _all[_all["r"].isin(R_VALUES)]
 
     _size = ["n_nodes", "n_edges", "r"]

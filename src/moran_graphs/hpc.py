@@ -94,7 +94,8 @@ def _kill_workers(name):
     start to find no one to ask."""
     path = run_dir(name) / "submissions.json"
     for submission in json.loads(path.read_text()) if path.exists() else []:
-        subprocess.run(["bkill", submission["workers"]], capture_output=True)
+        if "workers" in submission:  # not a --local launch
+            subprocess.run(["bkill", submission["workers"]], capture_output=True)
 
 
 # --- commands ----------------------------------------------------------------------------------------
@@ -140,6 +141,7 @@ def _launch(name, workers, local, queue, memory_mb):
                             wait=f"started({dispatcher_job})")
         _record_submission(directory, dispatcher=dispatcher_job, workers=workers_job, n_workers=workers)
         return None
+    _record_submission(directory, local=True, n_workers=workers)
     command = [sys.executable, "-u", "-m", "moran_graphs.hpc", "worker", name]
     processes = [subprocess.Popen(command, env={**os.environ, "LSB_JOBINDEX": str(index)})
                  for index in range(1, workers + 1)]

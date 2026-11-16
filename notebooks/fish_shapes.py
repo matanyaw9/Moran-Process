@@ -43,7 +43,7 @@ def _(mo):
     that exist as points rather than filling a matrix.
 
     Reads only the report written by `hpc finalize` (`load` raises if it is missing); nothing
-    here simulates. How a batch ran is in `report.py`.
+    here simulates. How a run went is in `report.py`.
 
     Mean times are conditional on fixation. `fixation_prob` counts censored runs (hit
     `max_steps`) as not fixed; the verification report says if there were any.
@@ -81,9 +81,9 @@ def _(mo):
 
 @app.cell
 def _():
-    BATCHES = ["2026-10-25-fish-shape-sweep"]
+    RUNS = ["2026-10-25-fish-shape-sweep"]
     R_VALUES = [1.1]  # the figures need exactly one
-    return BATCHES, R_VALUES
+    return RUNS, R_VALUES
 
 
 @app.cell
@@ -99,8 +99,8 @@ def _(mo):
 
 
 @app.cell
-def _(BATCHES, R_VALUES, json, load, pd):
-    _all, hists = load(BATCHES)
+def _(RUNS, R_VALUES, json, load, pd):
+    _all, hists = load(RUNS)
     results = _all[_all["r"].isin(R_VALUES)]
 
     random = results[results["category"] == "Random"]

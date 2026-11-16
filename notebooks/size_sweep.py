@@ -19,7 +19,7 @@ def _(mo):
 
     Every graph type as a function of N against random graphs of the same N and E. Reads only
     the report written by `hpc finalize` (`load` raises if it is missing); nothing here
-    simulates. How a batch ran (verification, speed, precision, pilot agreement) is in
+    simulates. How a run went (verification, speed, precision, pilot agreement) is in
     `report.py`. Asymmetric-lung, avian and fish shape sweeps have their own notebooks.
 
     Mean times are conditional on fixation. `fixation_prob` counts censored runs (hit
@@ -27,27 +27,27 @@ def _(mo):
 
     ## Configuration
 
-    The only cell to edit. Several batches are stitched with a `batch` column; a graph in two
-    batches stays two rows.
+    The only cell to edit. Several runs are stitched with a `run` column; a graph in two
+    runs stays two rows.
     """)
     return
 
 
 @app.cell
 def _():
-    BATCHES = [
+    RUNS = [
         "2026-10-14-respiratory-size-sweep-2",
         # "2026-10-14-respiratory-size-sweep-2-stage2",
         # "2026-11-02-precision-test-stage2",
     ]
     R_VALUES = [1.1]  # the per-r figures need exactly one
     DIRECTED = [False, True]  # [False] undirected only, [True] directed only
-    return BATCHES, DIRECTED, R_VALUES
+    return RUNS, DIRECTED, R_VALUES
 
 
 @app.cell
-def _(BATCHES, DIRECTED, PROPERTIES, R_VALUES, load):
-    _all, hists = load(BATCHES)
+def _(RUNS, DIRECTED, PROPERTIES, R_VALUES, load):
+    _all, hists = load(RUNS)
     print(f"{_all['hash'].nunique()} graphs, r values {sorted(_all['r'].unique().tolist())}")
     # Random graphs stay whatever DIRECTED is: they are the undirected cloud every type is compared to.
     _keep = _all["r"].isin(R_VALUES) & (_all["is_directed"].isin(DIRECTED) | (_all["category"] == "Random"))
@@ -86,7 +86,7 @@ def _(hists, mo, results, time_violins):
 
 @app.cell
 def _(results):
-    results[["batch", "name", "category", "n_nodes", "n_edges", "fixation_prob", "fixation_prob_lo",
+    results[["run", "name", "category", "n_nodes", "n_edges", "fixation_prob", "fixation_prob_lo",
              "fixation_prob_hi", "fixation_prob_over_random", "mean_fixation_time", "mean_fixation_time_se",
              "mean_fixation_time_over_random", "n_random_matches", "n_censored"]].sort_values(
         "fixation_prob", ascending=False)
@@ -202,7 +202,7 @@ def _(mo):
     ## Ad hoc
 
     Any two columns of `results`, or a subset of it. `hover=[...]` picks the columns shown on
-    hover (default N, E, r, batch, recipe). `scatter(ax, df, x, y)` draws the same thing on a
+    hover (default N, E, r, run, recipe). `scatter(ax, df, x, y)` draws the same thing on a
     matplotlib axis.
     """)
     return

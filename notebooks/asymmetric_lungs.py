@@ -23,9 +23,9 @@ def _(mo):
     mo.md("""
     # Asymmetric lungs
 
-    Batches that sweep `asymmetric_lung_graph` over `flow_ratio`, at one target size or
-    several, with random matches. Other respiratory batches go in `size_sweep.py`, whose
-    cross-size section needs one graph per type and size; how a batch ran is in `report.py`.
+    Runs that sweep `asymmetric_lung_graph` over `flow_ratio`, at one target size or
+    several, with random matches. Other respiratory runs go in `size_sweep.py`, whose
+    cross-size section needs one graph per type and size; how a run went is in `report.py`.
     Reads only the report written by `hpc finalize` (`load` raises if it is missing); nothing
     here simulates.
 
@@ -62,15 +62,15 @@ def _(mo):
 
 @app.cell
 def _():
-    BATCHES = ["2026-10-07-asymmetric-lungs-size-sweep"]
+    RUNS = ["2026-10-07-asymmetric-lungs-size-sweep"]
     R_VALUES = [1.1]  # the per-r figures need exactly one
     HUMAN_FLOW_RATIO = 0.326  # Kundu & Panchagnula 2023, the asymmetric_lung_graph default
-    return BATCHES, HUMAN_FLOW_RATIO, R_VALUES
+    return RUNS, HUMAN_FLOW_RATIO, R_VALUES
 
 
 @app.cell
-def _(BATCHES, R_VALUES, load):
-    _all, hists = load(BATCHES)
+def _(RUNS, R_VALUES, load):
+    _all, hists = load(RUNS)
     print(f"{_all['hash'].nunique()} graphs, r values {sorted(_all['r'].unique().tolist())}")
     results = _all[_all["r"].isin(R_VALUES)]
     results.groupby(["category", "r"])[["fixation_prob", "mean_fixation_time", "n_censored"]].agg(
@@ -139,7 +139,7 @@ def _(mo):
     mo.md("""
     ## Asymmetric lungs across sizes
 
-    For a batch that sweeps `flow_ratio` at several target sizes (`n_nodes` in the recipe),
+    For a run that sweeps `flow_ratio` at several target sizes (`n_nodes` in the recipe),
     e.g. 2026-10-07-asymmetric-lungs-size-sweep. One line per `flow_ratio` against the built N,
     which misses the target by a few percent; grey: the random trees.
 

@@ -1,9 +1,9 @@
-"""Figures for finished batches. Reads only the report written by `hpc finalize`.
+"""Figures for finished runs. Reads only the report written by `hpc finalize`.
 
-    python -m moran_graphs.plots <batch> [<batch> ...] [--out DIR]
+    python -m moran_graphs.plots <run> [<run> ...] [--out DIR]
 
-Several batches are stitched by concatenation with a `batch` column. A graph that sits in
-two batches stays two rows (the runs are not pooled), so it is drawn twice.
+Several runs are stitched by concatenation with a `run` column. A graph that sits in
+two runs stays two rows (the runs are not pooled), so it is drawn twice.
 """
 
 import argparse
@@ -19,8 +19,9 @@ import plotly.express as px
 import seaborn as sns
 from matplotlib.colors import LogNorm, Normalize
 
-from moran_graphs.hpc import DATA_ROOT, batch_path, load_report
-from moran_graphs.plan import HALF_WIDTH_TARGET, Z95, load_plan, repeats_label
+from moran_graphs.engine import FIXED
+from moran_graphs.hpc import load_report
+from moran_graphs.plan import DATA_ROOT, HALF_WIDTH_TARGET, Z95, load_run, load_zoo, run_dir, zoo_dir
 from moran_graphs.properties import properties
 from moran_graphs.theory import complete, fixation, formulas
 
@@ -55,113 +56,84 @@ LABELS = {
     "n_edges": "E",
 }
 MATCHED_METRICS = ("fixation_prob", "mean_fixation_time")  # compared with random graphs of the same N, E and r
-HOVER = ("n_nodes", "n_edges", "r", "batch", "kwargs")  # shown under the graph's name, in this order
+HOVER = ("n_nodes", "n_edges", "r", "run", "kwargs")  # shown under the graph's name, in this order
 # matplotlib marker -> the same shape in plotly, so both scatter functions agree
 MARKERS = {"o": "circle", "s": "square", "^": "triangle-up", "D": "diamond", "v": "triangle-down", "P": "cross",
            "X": "x", "*": "star"}
 
 
-def print_batch(batch):
-    """What the batch ran (plan, submission, graphs built), then its verification report."""
-    path = batch_path(batch)
-    plan = load_plan(path / "plan.json")
-    sim, lsf = plan["sim"], plan["lsf"]
+def print_run(name):
+    """The run's settings, its zoo's recipes, submissions and graphs built, then its verification report."""
+    run = load_run(name)
+    zoo = load_zoo(run["zoo"])
+    path = run_dir(name)
     submissions = json.loads((path / "submissions.json").read_text()) if (path / "submissions.json").exists() else []
-    graphs = pd.read_parquet(path / "graphs.parquet", columns=["category"])
-    print(f"BATCH {plan['batch_name']}: {plan['description'] or '(no description)'}")
+    graphs = pd.read_parquet(zoo_dir(run["zoo"]) / "graphs.parquet", columns=["category"])
+    print(f"RUN {name}: {run['description'] or '(no description)'}")
+    n = run["n"] if isinstance(run["n"], int) else f"{len(run['n'])} cells, n per cell from the pilot {run['pilot']}"
+    print(f"  {run['update_rule']} updating, engine {run['engine']}, r = {run['r_values']}, n = {n}, "
+          f"max_steps {run['max_steps']:,}, seed {run['seed']}")
     for sub in submissions:
         jobs = ", ".join(f"{k} {v}" for k, v in sub.items() if k not in ("time", "n_workers"))
         print(f"  submitted {time.strftime('%Y-%m-%d %H:%M', time.localtime(sub['time']))}: "
-              f"{sub['n_workers']} workers on {lsf['queue']} ({jobs})")
-    print(f"  {sim['update_rule']} updating, r = {sim['r_values']}, {repeats_label(sim)}, "
-          f"max_steps {sim['max_steps']:,}, keep_runs {sim['keep_runs']}")
-    print(f"  zoo_seed {plan['zoo_seed']}, batch_seed {plan['batch_seed']}")
-    for i, spec in enumerate(plan["specs"]):
-        kwargs = ", ".join(f"{k}={v!r}" for k, v in spec["kwargs"].items())
-        skip = "  skip_null_steps" if spec["skip_null_steps"] else ""
-        print(f"  [{i:>3}] {spec['factory']}({kwargs}) x{spec['count']}{skip}")
+              f"{sub['n_workers']} workers ({jobs})")
+    print(f"ZOO {zoo['name']}: {zoo['description'] or '(no description)'}, seed {zoo['seed']}")
+    for i, s in enumerate(zoo["recipes"]):
+        kwargs = ", ".join(f"{k}={v!r}" for k, v in s["kwargs"].items())
+        matches = f", random_matches={s['random_matches']}" if s["random_matches"] else ""
+        print(f"  [{i:>3}] {s['factory']}({kwargs}) x{s['count']}{matches}")
     print(f"  {len(graphs)} graphs built: {graphs['category'].value_counts().to_dict()}\n")
     print((path / "report" / "verification.txt").read_text())
 
 
-def print_run_report(batch):
-    """How the batch went: what you waited, where the time went, how much of the workers'
-    time was wasted, and the cost of each r. Only time inside simulate() is measured per
-    chunk; job startup and graph loading are not."""
-    path = batch_path(batch)
-    report = load_report(batch)
-    t = report["chunk_timing"].assign(wall=lambda d: d["end"] - d["start"])
-    submissions = json.loads((path / "submissions.json").read_text())
-    submitted, requested = submissions[0]["time"], submissions[0]["n_workers"]
+def print_run_report(name):
+    """How the run went: what you waited, CPU time, block lengths, how many workers got work, and
+    the tail. Block seconds are time inside simulate() only, so the start of a block is
+    approximated as its arrival minus its seconds."""
+    report = load_report(name)
+    blocks, speed = report["blocks"], report["speed"]
+    submissions = json.loads((run_dir(name) / "submissions.json").read_text())
+    requested = sum(sub["n_workers"] for sub in submissions)
     # finalize writes verification.txt last, so its mtime is when the report was done
-    finished = (path / "report" / "verification.txt").stat().st_mtime
-    first_start, last_end = t["start"].min(), t["end"].max()
-    workers = t.groupby(["job", "index"]).agg(first=("start", "min"), last=("end", "max"), busy=("wall", "sum"),
-                                              chunks=("chunk_id", "count"))
-    held = (workers["last"] - workers["first"]).sum()  # from a worker's first chunk to its last
-    gaps = held - workers["busy"].sum()  # claiming the next chunk and writing the last result
-    tail = last_end - workers["last"].min()
-    cpu_s, steps, runs = t["cpu"].sum(), t["steps"].sum(), t["count"].sum()
-
-    def clock(seconds):
-        return time.strftime("%H:%M:%S", time.localtime(seconds))
+    finished = (run_dir(name) / "report" / "verification.txt").stat().st_mtime
+    started = (blocks["received"] - blocks["seconds"]).min()
+    last_per_worker = blocks.groupby("worker")["received"].max()
+    tail = blocks["received"].max() - last_per_worker.min()
+    length = blocks["seconds"].quantile([0.1, 0.5, 0.9, 1])
 
     def minutes(seconds):
         return f"{seconds / 60:.1f} min" if seconds < 3600 else f"{seconds / 3600:.2f} h"
 
-    print(f"{path.name}: verification {report['verification']['overall']}, "
-          f"{t['graph_idx'].nunique()} graphs x {t['r'].nunique()} r values, {runs:,} runs in {len(t):,} chunks\n")
-    print(f"YOUR WAIT: {minutes(finished - submitted)}")
-    print(f"  {clock(submitted)}  submitted")
-    print(f"  {clock(first_start)}  first chunk started   {minutes(first_start - submitted):>9}  queue + prepare job")
-    print(f"  {clock(last_end)}  last chunk finished   {minutes(last_end - first_start):>9}  simulating")
-    print(f"  {clock(finished)}  report written        {minutes(finished - last_end):>9}  finalize job\n")
-
-    print("COMPUTE")
-    print(f"  CPU time simulating   {cpu_s / 3600:.2f} CPU hours ({cpu_s / 60:,.0f} CPU min)")
-    print(f"  speed                 {steps / cpu_s / 1e6:.0f}M Moran steps per CPU second, "
-          f"{steps / runs:,.0f} steps per run on average")
-    print(f"  chunk length          median {t['wall'].median():.1f} s "
-          f"(p10 {t['wall'].quantile(0.1):.1f}, p90 {t['wall'].quantile(0.9):.1f}, max {t['wall'].max():.1f})\n")
-
-    print("WASTE")
-    print(f"  workers               {len(workers)} of {requested} requested got a chunk")
-    print(f"  worker time held      {minutes(held)} (each worker from its first chunk to its last)")
-    print(f"    simulating          {workers['busy'].sum() / held:.0%}")
-    print(f"    between chunks      {gaps / held:.0%}  ({gaps / len(t):.2f} s per chunk: claim + write result)")
-    print(f"  tail                  {minutes(tail)} from the first worker running out of chunks to the last finishing")
-    print("  not measured          job startup, graph loading, queue time of each worker\n")
-
-    per_r = t.groupby("r").agg(cpu_s=("cpu", "sum"), steps=("steps", "sum"), runs=("count", "sum"))
-    per_r = pd.DataFrame({
-        "CPU min": (per_r["cpu_s"] / 60).round(1),
-        "share of CPU": (per_r["cpu_s"] / cpu_s * 100).round(0).astype(int).astype(str) + "%",
-        "steps per run": per_r["steps"].div(per_r["runs"]).round(0).astype(int),
-        "M steps per CPU s": (per_r["steps"] / per_r["cpu_s"] / 1e6).round(0).astype(int),
-    })
-    print("PER r (all r values run mixed on the same workers, so only CPU time can be split)")
-    print("  " + per_r.to_string().replace("\n", "\n  "))
+    print(f"{name}: verification {report['verification']['overall']}, {len(blocks):,} blocks\n")
+    print(f"YOUR WAIT: {minutes(finished - submissions[0]['time'])} from the first submission to the report")
+    print(f"  {minutes(started - submissions[0]['time'])} until the first block started (queue, dispatcher)")
+    print(f"  {minutes(blocks['received'].max() - started)} simulating, "
+          f"{minutes(finished - blocks['received'].max())} until the report was written\n")
+    print(f"CPU time simulating   {speed['cpu_hours']:.2f} CPU hours")
+    print(f"block length          median {length[0.5]:.1f} s (p10 {length[0.1]:.1f}, p90 {length[0.9]:.1f}, "
+          f"max {length[1]:.1f})")
+    print(f"workers               {blocks['worker'].nunique()} of {requested} requested got a block")
+    print(f"tail                  {minutes(tail)} from the first worker's last block to the last block")
 
 
-def load(batches):
-    """results and histograms of every batch, with a `batch` column and the comparison with
-    matched random graphs (see _versus_random). Raises if a batch has not been finalized."""
+def load(runs):
+    """results and histograms of every run, with a `run` column and the comparison with
+    matched random graphs (see _versus_random). Raises if a run has not been finalized."""
     results, hists = [], []
-    for batch in batches:
-        report = load_report(batch)
-        name = batch_path(batch).name
-        results.append(report["results"].assign(batch=name))
-        hists.append(report["histograms"].assign(batch=name))
+    for name in runs:
+        report = load_report(name)
+        results.append(report["results"].assign(run=name))
+        hists.append(report["histograms"].assign(run=name))
     results = pd.concat(results, ignore_index=True)
-    repeated = results.groupby(["hash", "r"])["batch"].nunique().gt(1).sum()
+    repeated = results.groupby(["hash", "r"])["run"].nunique().gt(1).sum()
     if repeated:
-        print(f"{repeated} (graph, r) cells appear in more than one batch, each is drawn once per batch")
+        print(f"{repeated} (graph, r) cells appear in more than one run, each is drawn once per run")
     return _versus_random(results), pd.concat(hists, ignore_index=True)
 
 
 def _versus_random(results):
     """Compares each graph with the random graphs of the same N, E and r (in any loaded
-    batch). Adds, per metric: <metric>_random_mean, <metric>_random_lo/_hi (their 2.5 and
+    run). Adds, per metric: <metric>_random_mean, <metric>_random_lo/_hi (their 2.5 and
     97.5 percentiles), <metric>_over_random (the graph over that mean) and
     <metric>_stands_out (outside the middle 95%); and n_random_matches. NaN (stands_out
     False) where there are no matches. A random graph is compared with its own cloud."""
@@ -407,7 +379,7 @@ def precision(results, target=HALF_WIDTH_TARGET):
     runs, fixed runs (they set the precision of both metrics), SE, and the relative 95% CI
     half-width (Wilson). Bottom row, fixation time given fixation: CV and sd of one run's
     time, SE of the mean (sd / sqrt(fixed runs)), and its relative 95% half-width. The
-    dashed line is the half-width stage_two_plan sizes n for."""
+    dashed line is the half-width stage_two_run sizes n for."""
     p = results["fixation_prob"]
     df = results.assign(
         fixation_prob_se=np.sqrt(p * (1 - p) / results["n"]),
@@ -459,7 +431,7 @@ def time_violins(results, hists, r, rows=None):
     results to one per N first. Each row has its own N axis, so rows of different sizes
     stay compact."""
     results = results[results["r"] == r]
-    fixed = hists[(hists["r"] == r) & (hists["winner"] == 0)].set_index(["batch", "graph_idx"])["steps_hist"]
+    fixed = hists[(hists["r"] == r) & (hists["outcome"] == FIXED)].set_index(["run", "graph_idx"])["steps_hist"]
     cv = results["fixation_time_sd"] / results["mean_fixation_time"]
     random = results[results["category"] == "Random"]
     graphs = results[(results["category"] != "Random") & (results["n_random_matches"] > 0)]
@@ -474,7 +446,7 @@ def time_violins(results, hists, r, rows=None):
         for x, (n, at_n) in enumerate(part.groupby("n_nodes")):
             cloud = random[random["n_nodes"].eq(n) & random["n_edges"].isin(at_n["n_edges"])]
             for side, cells, color in ((-1, at_n, COLORS[category]), (1, cloud, COLORS["Random"])):
-                steps, density = _density(fixed.loc[list(zip(cells["batch"], cells["graph_idx"]))])
+                steps, density = _density(fixed.loc[list(zip(cells["run"], cells["graph_idx"]))])
                 ax.fill_betweenx(steps, x, x + side * 0.42 * density, color=color, alpha=0.8, lw=0)
                 ax.text(x + side * 0.22, 0.02, f"{cv[cells.index].median():.2f}", transform=ax.get_xaxis_transform(),
                         ha="center", fontsize=8, color="0.3")
@@ -491,12 +463,12 @@ def pilot_agreement(results):
     """Stage two against its pilot: for each (graph, r) cell, the two independent estimates
     as z = (stage two - pilot) / sqrt(SE_pilot^2 + SE_stage_two^2), per metric. If the engine,
     the seeding and the SEs are right, z is standard normal: about 5% of cells beyond 1.96.
-    Takes stage-two results; the pilot is the one named in each batch's plan. Returns None
-    when no loaded batch has a pilot."""
-    pilots = {b: load_plan(batch_path(b) / "plan.json").get("pilot") for b in results["batch"].unique()}
-    stage_two = results[results["batch"].map(pilots).notna()]
+    Takes stage-two results; the pilot is the one named in each run's run.json. Returns None
+    when no loaded run has a pilot."""
+    pilots = {name: load_run(name).get("pilot") for name in results["run"].unique()}
+    stage_two = results[results["run"].map(pilots).notna()]
     if stage_two.empty:
-        print("no stage-two batch loaded (no pilot in any plan.json), pilot_agreement draws nothing")
+        print("no stage-two run loaded (no pilot in any run.json), pilot_agreement draws nothing")
         return None
     pilot = pd.concat([load_report(p)["results"] for p in set(pilots.values()) - {None}])
     both = stage_two.merge(pilot, on=["hash", "r"], suffixes=("", "_pilot"), validate="one_to_one")
@@ -556,15 +528,15 @@ def _save(fig, path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("batches", nargs="+")
-    parser.add_argument("--out", type=Path, help="default: <data root>/figures/<batch names joined by +>")
+    parser.add_argument("runs", nargs="+")
+    parser.add_argument("--out", type=Path, help="default: <data root>/figures/<run names joined by +>")
     a = parser.parse_args()
 
-    for batch in a.batches:
-        print_batch(batch)
-        print_run_report(batch)
-    results, _ = load(a.batches)
-    out = a.out or DATA_ROOT / "figures" / "+".join(batch_path(b).name for b in a.batches)
+    for name in a.runs:
+        print_run(name)
+        print_run_report(name)
+    results, _ = load(a.runs)
+    out = a.out or DATA_ROOT / "figures" / "+".join(a.runs)
     out.mkdir(parents=True, exist_ok=True)
     varying = [p for p in PROPERTIES if results[p].dtype != bool and results[p].nunique() > 1]
 
