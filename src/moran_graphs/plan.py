@@ -108,40 +108,66 @@ def load_zoo(name):
     return zoo
 
 
-def build_zoo(zoo):
-    """The zoo's graphs as records {graph, W, recipe_idx, kwargs, hash}, deduplicated by hash.
+def _draws_seeds(s):
+    """A recipe whose graphs get drawn seeds: its factory takes one and the recipe fixes none."""
+    return _seedable(_factory(s["factory"])) and "seed" not in s["kwargs"]
 
-    Recipe i draws its graph seeds from the i-th child of SeedSequence(seed), so appending a recipe
-    never changes earlier graphs. A seedable recipe redraws on a hash already in the zoo and raises
-    if it cannot find `count` distinct graphs, unless it is up_to: then it stops. A deterministic
-    recipe that collides is a duplicate line and is dropped. Graphs of a series (count > 1) are
-    named random_n31_e40_i0, random_n31_e40_i1, ..., numbered across the whole zoo.
-    """
-    rngs =[np.random.default_rng(child) for child in np.random.SeedSequence(zoo["seed"]).spawn(len(zoo["recipes"]))]
-    built, seen, series_index = [], set(), Counter()
-    for recipe_idx, (s, rng) in enumerate(zip(zoo["recipes"], rngs)):
-        fn = _factory(s["factory"])
-        seedable = _seedable(fn) and "seed" not in s["kwargs"]
+
+def attempt_seeds(zoo, recipe_idx, n_attempts=None):
+    """The seeds of a recipe's first n_attempts attempts (default: its count), or [None] for a recipe
+    that draws none: it has a single attempt. Attempt k always takes the k-th draw of the recipe's
+    own stream, SeedSequence(zoo seed).spawn(n_recipes)[recipe_idx], whether earlier attempts were
+    kept or not, so attempts can be built in any order, on any worker. Appending a recipe never
+    changes earlier graphs."""
+    s = zoo["recipes"][recipe_idx]
+    if not _draws_seeds(s):
+        return [None]
+    rng = np.random.default_rng(np.random.SeedSequence(zoo["seed"]).spawn(len(zoo["recipes"]))[recipe_idx])
+    # one draw per call: a single call for n numbers would give other seeds than the zoos built so far
+    return [int(rng.integers(2**32)) for _ in range(n_attempts or s["count"])]
+
+
+def build_candidate(zoo, recipe_idx, seed):
+    """One attempt of a recipe, as a zoo stores it: W, node positions, hash, name, category, the
+    kwargs it was built with (seed included) and its edge count."""
+    s = zoo["recipes"][recipe_idx]
+    kwargs = dict(s["kwargs"]) if seed is None else {**s["kwargs"], "seed": seed}
+    graph = _factory(s["factory"])(**kwargs)
+    W = graph.csr()
+    return {"W": W, "positions": _positions(graph.graph), "hash": wl_hash(W), "name": graph.name,
+            "category": graph.category, "kwargs": kwargs, "n_edges": graph.graph.number_of_edges()}
+
+
+def select_graphs(zoo, candidates):
+    """Deduplicates a zoo by hash, over candidates[i] = [(hash, name), ...]: recipe i's attempts so
+    far, in order. Recipe by recipe, a graph whose hash is already kept is skipped. A seedable recipe
+    then takes its next attempt and raises if it cannot find `count` distinct graphs in
+    MAX_SEED_REDRAWS attempts in a row, unless it is up_to: then it stops. A deterministic recipe
+    that collides is a duplicate line and is dropped. Graphs of a series (count > 1) are named
+    random_n31_e40_i0, random_n31_e40_i1, ..., numbered across the whole zoo.
+
+    Returns (kept, None), kept = [(recipe_idx, attempt, name)] in zoo order, or (None, (recipe_idx,
+    n_attempts)) when a recipe runs out of attempts: every later recipe depends on what it keeps."""
+    kept, seen, series_index = [], set(), Counter()
+    for recipe_idx, s in enumerate(zoo["recipes"]):
+        attempts, attempt, seedable = candidates[recipe_idx], 0, _draws_seeds(s)
         for n_drawn in range(s["count"]):
             for _ in range(MAX_SEED_REDRAWS if seedable else 1):
-                kwargs = dict(s["kwargs"])
-                if seedable:
-                    kwargs["seed"] = int(rng.integers(2**32))
-                graph = fn(**kwargs)
-                W = graph.csr()
-                graph_hash = wl_hash(W)
+                if attempt == len(attempts):
+                    # the draws still to make, plus as many again as have collided so far
+                    return None, (recipe_idx, attempt + (s["count"] - n_drawn) + (attempt - n_drawn))
+                graph_hash, name = attempts[attempt]
+                attempt += 1
                 if graph_hash not in seen:
                     seen.add(graph_hash)
                     if s["count"] > 1:
-                        base = graph.name
-                        graph.name = f"{base}_i{series_index[base]}"
+                        base, name = name, f"{name}_i{series_index[name]}"
                         series_index[base] += 1
-                    built.append({"graph": graph, "W": W, "recipe_idx": recipe_idx,
-                                  "kwargs": kwargs, "hash": graph_hash})
+                    kept.append((recipe_idx, attempt - 1, name))
                     break
             else:
                 if s["up_to"]:
-                    print(f"recipe[{recipe_idx}] {graph.name}: drew {n_drawn} of {s['count']}, "
+                    print(f"recipe[{recipe_idx}] {name}: drew {n_drawn} of {s['count']}, "
                           f"no new graph of this size after {MAX_SEED_REDRAWS} redraws", flush=True)
                     break
                 if seedable:
@@ -149,7 +175,24 @@ def build_zoo(zoo):
                                      f"only {n_drawn} of {s['count']} distinct graphs after "
                                      f"{MAX_SEED_REDRAWS} redraws, lower count")
                 print(f"recipe[{recipe_idx}] {s['factory']}: duplicate graph dropped", flush=True)
-    return built
+    return kept, None
+
+
+def build_zoo(zoo):
+    """The zoo's graphs built here, one after another: build_candidate records plus recipe_idx and
+    the graph's name in the zoo, in zoo order. hpc builds the same zoo with the attempts spread over
+    workers: same seeds, same select_graphs."""
+    seeds = [attempt_seeds(zoo, recipe_idx) for recipe_idx in range(len(zoo["recipes"]))]
+    built = [[] for _ in zoo["recipes"]]
+    while True:
+        for recipe_idx, recipe_seeds in enumerate(seeds):
+            built[recipe_idx] += [build_candidate(zoo, recipe_idx, seed) for seed in recipe_seeds[len(built[recipe_idx]):]]
+        kept, more = select_graphs(zoo, [[(c["hash"], c["name"]) for c in attempts] for attempts in built])
+        if kept is not None:
+            return [{**built[recipe_idx][attempt], "recipe_idx": recipe_idx, "name": name}
+                    for recipe_idx, attempt, name in kept]
+        recipe_idx, n_attempts = more
+        seeds[recipe_idx] = attempt_seeds(zoo, recipe_idx, n_attempts)
 
 
 def _positions(G):
@@ -157,12 +200,12 @@ def _positions(G):
     return np.array([G.nodes[node].get("pos", (np.nan, np.nan)) for node in G.nodes()], dtype=np.float64)
 
 
-def write_zoo_graphs(name):
-    """Builds the zoo and writes it: the CSR arrays and node positions of all graphs concatenated in
-    four graphs/*.npy files (one file per graph would mean thousands of files and open memory maps),
-    and graphs.parquet with each graph's offsets into them, written last: it means "built"."""
+def write_zoo_graphs(name, records):
+    """Writes a zoo's graphs (records as build_zoo returns them): the CSR arrays and node positions
+    of all graphs concatenated in four graphs/*.npy files (one file per graph would mean thousands of
+    files and open memory maps), and graphs.parquet with each graph's offsets into them, written
+    last: it means "built"."""
     zoo = load_zoo(name)
-    records = build_zoo(zoo)
     matrices = [sp.csr_array(record["W"]) for record in records]
     n_nodes = np.array([W.shape[0] for W in matrices])
     n_entries = np.array([W.nnz for W in matrices])
@@ -171,17 +214,17 @@ def write_zoo_graphs(name):
     np.save(directory / "indptr.npy", np.concatenate([W.indptr for W in matrices]))
     np.save(directory / "indices.npy", np.concatenate([W.indices for W in matrices]))
     np.save(directory / "data.npy", np.concatenate([W.data for W in matrices]).astype(np.float64))
-    np.save(directory / "positions.npy", np.concatenate([_positions(record["graph"].graph) for record in records]))
+    np.save(directory / "positions.npy", np.concatenate([record["positions"] for record in records]))
     graphs = pd.DataFrame({
         "graph_idx": np.arange(len(records)),
         "hash": [record["hash"] for record in records],
-        "name": [record["graph"].name for record in records],
-        "category": [record["graph"].category for record in records],
+        "name": [record["name"] for record in records],
+        "category": [record["category"] for record in records],
         "factory": [zoo["recipes"][record["recipe_idx"]]["factory"] for record in records],
         "recipe_idx": [record["recipe_idx"] for record in records],
         "kwargs": [json.dumps(record["kwargs"], sort_keys=True) for record in records],
         "n_nodes": n_nodes,
-        "n_edges": [record["graph"].graph.number_of_edges() for record in records],
+        "n_edges": [record["n_edges"] for record in records],
         # offsets into the concatenated arrays; each graph's indptr has n_nodes + 1 entries
         "node_start": np.cumsum(n_nodes) - n_nodes,
         "indptr_start": np.cumsum(n_nodes + 1) - (n_nodes + 1),
@@ -219,13 +262,22 @@ def read_positions(name, graph_idx):
     return arrays["positions"][start:start + offsets["n_nodes"][graph_idx]]
 
 
+def graph_properties(name, graph_idx):
+    return properties(graph_from_W(read_graph(name, graph_idx)))
+
+
+def write_zoo_properties(name, rows):
+    """Writes properties.parquet from one row per graph ({"hash", <property>: value}), in graph order.
+    Written after graphs.parquet: a zoo with properties is complete."""
+    tmp = zoo_dir(name) / ".properties.parquet.tmp"
+    pd.DataFrame(rows).to_parquet(tmp, index=False)
+    os.replace(tmp, zoo_dir(name) / "properties.parquet")
+
+
 def compute_zoo_properties(name):
+    """The properties of a built zoo, computed here one graph after another (hpc spreads them over workers)."""
     graphs = pd.read_parquet(zoo_dir(name) / "graphs.parquet")
-    rows = []
-    for row in graphs.itertuples():
-        values = properties(graph_from_W(read_graph(name, row.graph_idx)))
-        rows.append({"hash": row.hash, **values})
-    pd.DataFrame(rows).drop_duplicates("hash").to_parquet(zoo_dir(name) / "properties.parquet", index=False)
+    write_zoo_properties(name, [{"hash": row.hash, **graph_properties(name, row.graph_idx)} for row in graphs.itertuples()])
 
 
 def make_run(name, zoo, r_values, n, seed, update_rule="Bd", engine="rust", max_steps=10**10,

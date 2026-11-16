@@ -19,7 +19,7 @@ def pilot_and_stage_two(tmp_path_factory):
         plan.recipe(PopulationGraph.star_graph, n_nodes=8),
     ], seed=3)
     plan.save_zoo(zoo)
-    hpc.submit_zoo("plots-zoo", local=True)
+    hpc.submit_zoo("plots-zoo", workers=2, local=True)
     pilot = plan.make_run("pilot", "plots-zoo", [1.0, 2.0], 2000, seed=4)
     plan.save_run(pilot)
     pilot_report = hpc.submit_run("pilot", workers=2, local=True)

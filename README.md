@@ -43,16 +43,17 @@ The design (zoos, runs, dispatcher, seeds, files) is in [PIPELINE.md](PIPELINE.m
    seed, update rule, engine): `recipe`, `make_zoo`, `save_zoo`, `make_run`, `save_run` from `moran_graphs.plan`.
    Copy `plans/2026-11-16-validation.py`, then `python plans/<script>.py`. Zoos and runs are frozen once saved
    (`save_*` refuses to overwrite), so a change is a new name.
-2. **Build the zoo:** `python -m moran_graphs.hpc zoo <zoo>` queues two LSF jobs, graphs and then properties.
-   Wait for both before starting a run (`bjobs`).
-3. **Run:**
+2. **Run:**
    ```
    python -m moran_graphs.hpc run <run> --workers K             # dispatcher job + array of K worker jobs
    python -m moran_graphs.hpc run <run> --workers K --local     # on an inode or your own computer, K processes
    ```
-   Optional `--queue` (default `gsla-cpu`) and `--memory-mb` (per worker). The dispatcher finalizes the run when
-   every cell is complete. The number of workers does not change any result.
-4. **Watch:** `python -m moran_graphs.hpc status <run>`. **Recover:** if the dispatcher stopped, `resume <run>
+   If the run's zoo is not built yet, the same workers build it first (graphs, then their properties), then
+   simulate; the dispatcher writes the report when every cell is complete. Optional `--queue` (default
+   `gsla-cpu`) and `--memory-mb` (per worker). The number of workers does not change any result.
+3. **Optional, a zoo alone:** `python -m moran_graphs.hpc zoo <zoo> --workers K` builds a zoo without running
+   anything, to look at its graphs first.
+4. **Watch:** `python -m moran_graphs.hpc status <run>` (or `<zoo>`). **Recover:** if the dispatcher stopped, `resume <run>
    --workers K` hands out only the runs missing from `results.jsonl`; `finalize <run>` rewrites the report by hand.
 5. **Read:** `<data>/runs/<run>/report/` holds `verification.txt` (read it first), `results.parquet` (one row per graph
    and r), `nodes.parquet` (per start node), `histograms.parquet` (fixation time histograms) and `blocks.parquet`

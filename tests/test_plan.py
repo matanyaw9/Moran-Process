@@ -31,15 +31,16 @@ def test_frozen_files_and_graph_readers(tmp_path, monkeypatch):
     plan.save_zoo(zoo)
     with pytest.raises(FileExistsError):
         plan.save_zoo(zoo)
-    plan.write_zoo_graphs("tiny")
+    built = plan.build_zoo(zoo)
+    plan.write_zoo_graphs("tiny", built)
     metadata = pd.read_parquet(plan.zoo_dir("tiny") / "graphs.parquet")
     assert len(metadata) == 6
-    built = plan.build_zoo(zoo)
     for index, record in enumerate(built):
-        np.testing.assert_array_equal(plan.read_graph("tiny", index).toarray(), record["graph"].csr().toarray())
-        G = record["graph"].graph
-        want = [G.nodes[node].get("pos", (np.nan, np.nan)) for node in G.nodes()]
-        np.testing.assert_array_equal(plan.read_positions("tiny", index), np.array(want, dtype=float))
+        np.testing.assert_array_equal(plan.read_graph("tiny", index).toarray(), record["W"].toarray())
+        np.testing.assert_array_equal(plan.read_positions("tiny", index), record["positions"])
+    G = PopulationGraph.star_graph(7).graph  # positions in W's row order, straight from the factory
+    want = [G.nodes[node].get("pos", (np.nan, np.nan)) for node in G.nodes()]
+    np.testing.assert_array_equal(plan.read_positions("tiny", 2), np.array(want, dtype=float))
     assert sorted(p.name for p in (plan.zoo_dir("tiny") / "graphs").iterdir()) == [
         "data.npy", "indices.npy", "indptr.npy", "positions.npy"]
     plan.compute_zoo_properties("tiny")

@@ -11,8 +11,10 @@ model that was off by up to 196x, so a few chunks ran for hours on one core (fis
 - **run**: simulation settings applied to one zoo: r values, n, update rule, engine, seed.
 - **cell**: one (graph, r) pair of a run. Its runs are numbered 0 .. n_runs - 1.
 - **block**: a range of run numbers [start, stop) of one cell, about a minute of work.
-- **dispatcher**: one process that hands out blocks and records results.
-- **worker**: a process that asks the dispatcher for a block, simulates it, and sends back the sums.
+- **task**: what the dispatcher hands out: a graph attempt or a graph's properties (while the zoo is
+  being built), or a block.
+- **dispatcher**: one process that hands out tasks and records results.
+- **worker**: a process that asks the dispatcher for a task, does it, and sends back the result.
 
 ## Files
 
@@ -20,7 +22,9 @@ model that was off by up to 196x, so a few chunks ran for hours on one core (fis
 <data>/zoos/<zoo>/zoo.json            recipes + seed. Written once: any change is a new zoo
                   graphs.parquet      graph_idx, hash, name, category, factory, recipe_idx, kwargs, n_nodes, n_edges
                   graphs/*.npy        CSR arrays and node positions of all graphs, memory-mapped
-                  properties.parquet  structural metrics by hash, from the properties job
+                  properties.parquet  structural metrics by hash. Written last: the zoo is complete
+                  building.json       while a dispatcher builds the zoo: which run (or `zoo` command)
+                  candidates/         graph attempts while the zoo is being built, removed after
 <data>/runs/<run>/run.json            zoo, r_values, n, update_rule, engine, seed, max_steps. Written once
                   dispatcher.json     ip, port, token of the live dispatcher
                   submissions.json    LSF job ids of each submission
@@ -78,8 +82,22 @@ it runs in the calling process with K worker subprocesses on 127.0.0.1. It write
 `dispatcher.json` (IP, port, random token) when it starts; workers connect by IP.
 
 `POST /work` with `{"token", "worker", "result"}` (result is null on the first call) answers one of
-`{"block": {...}}`, `{"wait": seconds}`, `{"stop": true}`. `GET /status?token=...` returns progress.
-A block message carries graph_idx, n_nodes, r, start, stop, cell seed, update_rule, engine, max_steps.
+`{"task": {...}}`, `{"wait": seconds}`, `{"stop": true}`. `GET /status?token=...` returns progress.
+A task has a `kind`. A block carries graph_idx, n_nodes, r, start, stop, cell seed, update_rule,
+engine, max_steps.
+
+A run whose zoo is not complete builds it first, with the same workers:
+1. Graph attempts, one task each, largest graphs first. Attempt k of recipe i always uses the k-th
+   draw of recipe i's seed stream, whether earlier attempts are kept or not, so attempts can be built
+   in any order. The worker leaves the graph in `candidates/` and sends back its hash.
+2. Once every attempt is in, the dispatcher replays the dedup in recipe order (`plan.select_graphs`):
+   a hash already kept is skipped, and a seedable recipe takes its next attempt. A recipe short of
+   attempts gets more, and the replay runs again. The result is exactly `plan.build_zoo`'s, the
+   serial build. Then it writes the zoo's files from the kept candidates.
+3. Each graph's properties, one task each, before any block: then properties.parquet.
+
+Workers wait while the graphs are being built. `building.json` stops a second dispatcher from
+building the same zoo: a run whose zoo another run is building is refused until it is built.
 
 Choosing the next block for a worker:
 1. The worker's current cell, if it has runs not yet handed out (the graph is already loaded).
@@ -92,7 +110,10 @@ estimate cannot create a tail.
 
 Failures:
 - A block not answered by its deadline (max(600 s, 10 x expected time)) goes back to the queue with
-  the same [start, stop). A late duplicate answer is ignored: it would be identical anyway.
+  the same [start, stop). A late duplicate answer is ignored: it would be identical anyway. A zoo
+  task's length is not known in advance: its deadline is 600 s, doubled each time it goes out again.
+- An error while building the zoo (e.g. a recipe that cannot find `count` distinct graphs) stops
+  the dispatcher with that error.
 - When nothing is left to hand out but blocks are in flight, up to 4 asking workers are told to wait
   (for re-issued blocks); the rest are told to stop.
 - If the dispatcher dies, workers retry for 5 minutes and exit. `resume` starts a new dispatcher:
@@ -105,12 +126,13 @@ Failures:
 ## Commands
 
 ```
-python -m moran_graphs.hpc zoo <zoo> [--local]                     build graphs, then properties
 python -m moran_graphs.hpc run <run> --workers K [--local] [--queue gsla-cpu] [--memory-mb M]
-python -m moran_graphs.hpc status <run>
+python -m moran_graphs.hpc zoo <zoo> --workers K [--local]     optional: build a zoo without a run
+python -m moran_graphs.hpc status <run or zoo>
 python -m moran_graphs.hpc resume <run> --workers K [--local]
 python -m moran_graphs.hpc finalize <run>
 ```
+`run` builds the zoo first when it is not complete. `zoo` is for looking at a zoo before running it.
 Zoos and runs are defined in scripts under `plans/`:
 ```python
 avian = [recipe(PopulationGraph.avian_graph, n_parabronchi=n, l_parabronchi=l) for n, l in shapes]
@@ -120,5 +142,4 @@ save_run(make_run("avian-shapes-pilot", zoo="avian-shapes", r_values=[1.1], n=10
 
 ## Later
 
-The dispatcher handing out zoo building and properties as tasks too; dB; `plots.load` reading runs;
-the random_graph sampler; node roles (trachea, alveolus) from the factories.
+dB; the random_graph sampler; node roles (trachea, alveolus) from the factories.
