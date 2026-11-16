@@ -18,11 +18,11 @@ death-Birth (dB) updating. Paper draft due mid-November 2026.
 src/moran_graphs/
   PopulationGraph.py  # Graph dataclass + every factory (lungs, avian, fish, random, ...)
   properties.py       # structural metrics as pure functions of a Graph
-  engine.py           # simulate() and (later) exact(); same output columns
-  plan.py             # batch plans: JSON recipes, seeding, zoo building, dedup
-  hpc.py              # one LSF array submitter + aggregation
-  plots.py            # (planned) one function per paper figure, takes a tidy DataFrame
-rust/engine/          # current Moran simulation engine (pyo3, built into moran_graphs._engine)
+  engine.py           # the engine contract: simulate() per-run arrays, ENGINES; exact() later
+  plan.py             # zoos (graph recipes, seeding, dedup) and runs (r values, n, seed, engine)
+  hpc.py              # dispatcher, workers, LSF submission, finalize (report)
+  plots.py            # one function per paper figure, takes a tidy DataFrame
+rust/engine/          # Moran simulation engine (pyo3, moran_graphs._engine): plain, and null-step skipping ("rust-skip")
 rust/exact/           # Hila's exact solver for small N: standalone binary, JSON in, JSON out
 ```
 Possible later ports, only when I ask: the C++ Moran simulation (pybind11, tag
@@ -37,15 +37,17 @@ Data lives outside the repo (path from config), never inside it.
   `node_attrs: dict[str, np.ndarray]` for roles such as trachea/bronchus/alveolus.
   `recipe = (factory_name, kwargs)` uses the factory's own kwarg names, so any graph
   can be rebuilt from its recipe.
-- **Identity is a hash** (Weisfeiler-Lehman, weight-aware). Properties, results and plans
+- **Identity is a hash** (Weisfeiler-Lehman, weight-aware). Properties, results and runs
   all join on `(hash, r)`.
 - **Properties are computed separately**, never at construction, and stored as a table.
-- **One measurement interface**: `simulate(graph, r, n_repeats, update_rule, seed)` and
-  `exact(graph, r, update_rule)` return the same columns. The engines are swappable.
-- **Batch plans are recipes, not graphs**: factory + kwargs + count, r values, n_repeats,
-  `zoo_seed`, `batch_seed`. Spec i's RNG stream is `SeedSequence(zoo_seed).spawn(n)[i]`,
-  so appending a spec never changes earlier graphs. Dedup by hash; seedable specs redraw
-  on collision.
+- **One measurement interface**: `simulate(W, initial, r, seeds, update_rule, max_steps)` returns per-run
+  arrays (outcome, steps, n_changes); every engine in `ENGINES` has this signature, and a run names one. A later
+  `exact()` returns the columns of a run's results (`fixation_prob`, `mean_fixation_time`).
+- **Zoos and runs are recipes, not graphs**: a zoo is recipes (factory + kwargs + count) and a seed;
+  a run is a zoo, r values, n, update rule, engine and seed. Both are frozen once saved. Recipe i's RNG
+  stream is `SeedSequence(zoo seed).spawn(n)[i]`, so appending a recipe never changes earlier graphs.
+  Dedup by hash; seedable recipes redraw on collision. Run i of a cell uses seed `cell_seed + i`, so
+  results do not depend on blocks or workers (design: PIPELINE.md).
 - **Builders vs readers**: anything expensive is built by a job and only read by
   notebooks. A reader raises if its file is missing; it never computes silently.
 
@@ -53,7 +55,7 @@ Data lives outside the repo (path from config), never inside it.
 - **Statistics**: fixation probability and mean fixation time must match the archived v1 engine within Monte Carlo
   error on the validation graphs (complete, cycle, star, one lung, one random).
   The exact solver must match simulation on the same graphs, including directed ones.
-- **Censoring**: a run that hits `max_steps` is recorded as `censored=True`, never as
+- **Censoring**: a run that hits `max_steps` is recorded as `CENSORED` (outcome -1), never as
   an extinction. Mean time is conditional on fixation; say so wherever it is computed.
 - **Seeding**: every random draw traces back to a seed recorded in the output.
 - **Update rules**: Bd = pick reproducer by fitness, then neighbor by W row.
@@ -66,7 +68,6 @@ Data lives outside the repo (path from config), never inside it.
 - `/tmp` is node-local: bsub scripts and `-o/-e` paths go under /home/labs.
 - SSUSP is not a terminal state; short-queue jobs get preempted and restart from scratch.
 - Pipe bsub scripts on stdin; command strings get re-evaluated and mangled.
-- Never fuse result shards into one Parquet file (polars u32 row limit); scan as a glob.
 - Never change `src/` (edit, checkout, merge, stash) while `bjobs` shows a batch: the
   package is an editable install, so every job that has not started yet imports the
   working tree as it is at its start. Work on other branches in a `git worktree`.
@@ -96,7 +97,7 @@ Simple is best. The simplest code that is correct and fast wins.
 
 ## Out of scope unless I ask
 GA search and ML predictors (archived in v1 at tag `v1-archive`, figures pinned to
-commits there). Null-step skipping (Chatterjee et al.) is a possible later engine, not now.
+commits there).
 
 ## Review output format
 1. Correctness bugs (with a concrete failing input), most severe first.
