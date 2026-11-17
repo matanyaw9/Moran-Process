@@ -38,7 +38,7 @@ def _(mo):
 def _(mo):
     # Delete this dropdown with the archive once the rerun is accepted.
     run_choice = mo.ui.dropdown(
-        ["archive/2026-10-14-respiratory-size-sweep-2", "2026-11-17-respiratory-size-sweep"],
+        ["archive/2026-10-14-respiratory-size-sweep-2", "2026-11-18-respiratory-size-sweep"],
         value="archive/2026-10-14-respiratory-size-sweep-2", label="run")
     run_choice
     return (run_choice,)

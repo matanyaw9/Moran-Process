@@ -40,7 +40,7 @@ The design (zoos, runs, dispatcher, seeds, files) is in [PIPELINE.md](PIPELINE.m
 
 1. **Write a plan script** in `plans/` that saves a zoo (graph recipes and a seed) and the runs on it (r values, n,
    seed, update rule, engine): `recipe`, `make_zoo`, `save_zoo`, `make_run`, `save_run` from `moran_graphs.plan`.
-   Copy one, e.g. `plans/2026-11-17-classical-31N.py`, then `python plans/<script>.py`. Zoos and runs are frozen once saved
+   Copy one, e.g. `plans/2026-11-18-classical-31N.py`, then `python plans/<script>.py`. Zoos and runs are frozen once saved
    (`save_*` refuses to overwrite), so a change is a new name.
 2. **Run:**
    ```

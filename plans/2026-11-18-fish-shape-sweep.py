@@ -1,7 +1,7 @@
 # Rerun of 2026-10-25-fish-shape-sweep (archived as archive/2026-10-25-fish-shape-sweep) with the same recipes,
 # order and zoo seed, so every fish and random tree comes back hash for hash.
-# Fish shape at fixed N. The size sweep holds l_rod = 3 and lamellae = 10 (4 at N = 16) and grows n_rods, so it
-# says nothing about the other two axes. Here N = n_rods (1 + l_rod (1 + lamellae)) is exactly 16, 32, ..., 1024
+# Fish shape at fixed N. The size sweep holds l_rod = 3 and lamellae = 4 and grows n_rods, so it says nothing
+# about the other two axes (its fish are the (N / 16, 3, 4) shapes here, hash for hash). Here N = n_rods (1 + l_rod (1 + lamellae)) is exactly 16, 32, ..., 1024
 # and every (n_rods, l_rod, lamellae) that gives it runs: 8 to 38 shapes per size, 146 in total. n_rods is always
 # a power of two (it divides 2^k); (1, 1, N - 2) is the star and (1, N - 1, 0) the line. (2, N/2 - 1, 0) is the
 # line again, so the zoo drops it.
