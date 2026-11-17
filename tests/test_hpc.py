@@ -1,3 +1,4 @@
+import json
 import subprocess
 import sys
 import threading
@@ -42,6 +43,9 @@ def test_local_workers_resume_and_reports(tmp_path, monkeypatch, capsys):
     first = hpc.submit_run(name, workers=1, local=True)  # builds its zoo first
     assert sorted(path.name for path in plan.zoo_dir(zoo).iterdir()) == [
         "graphs", "graphs.parquet", "properties.parquet", "zoo.json"]
+    launch = json.loads((plan.run_dir(name) / "submissions.json").read_text())[0]
+    head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+    assert launch["commit"] == head and launch["dirty"] in (True, False)
     other_name = "tiny-run-three"
     plan.save_run(plan.make_run(other_name, zoo, [1.0, 2.0], 12, seed=19))
     second = hpc.submit_run(other_name, workers=3, local=True)

@@ -92,7 +92,17 @@ def _bsub(directory, job_name, args, queue, memory_mb, array=None, wait=None):
 def _record_submission(directory, **job_ids):
     path = directory / "submissions.json"
     submissions = json.loads(path.read_text()) if path.exists() else []
-    _write_json(path, submissions + [{"time": time.time(), **job_ids}])
+    _write_json(path, submissions + [{"time": time.time(), **job_ids, **_code_version()}])
+
+
+def _code_version():
+    """The commit of the checkout whose src/ the jobs import, and whether the files they run (src/,
+    rust/engine/) had uncommitted changes at launch: a seed reproduces a number only with the same code."""
+    git = ["git", "-C", os.path.dirname(os.path.abspath(__file__))]
+    commit = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+    changes = subprocess.run([*git, "status", "--porcelain", "--", ":/src", ":/rust/engine"],  # ":/" = repo root
+                             capture_output=True, text=True, check=True).stdout
+    return {"commit": commit, "dirty": bool(changes)}
 
 
 def _kill_workers(directory):
