@@ -27,19 +27,26 @@ def _(mo):
 
     ## Configuration
 
-    The only cell to edit. Several runs are stitched with a `run` column; a graph in two
-    runs stays two rows.
+    The only cell to edit. The dropdown picks the archived run or its rerun; open the notebook
+    twice to compare them side by side. One run at a time: never load a run together with its
+    pilot or stage two, their random clouds would be pooled.
     """)
     return
 
 
 @app.cell
-def _():
-    RUNS = [
-        "2026-10-14-respiratory-size-sweep-2",
-        # "2026-10-14-respiratory-size-sweep-2-stage2",
-        # "2026-11-02-precision-test-stage2",
-    ]
+def _(mo):
+    # Delete this dropdown with the archive once the rerun is accepted.
+    run_choice = mo.ui.dropdown(
+        ["archive/2026-10-14-respiratory-size-sweep-2", "2026-11-17-respiratory-size-sweep"],
+        value="archive/2026-10-14-respiratory-size-sweep-2", label="run")
+    run_choice
+    return (run_choice,)
+
+
+@app.cell
+def _(run_choice):
+    RUNS = [run_choice.value]
     R_VALUES = [1.1]  # the per-r figures need exactly one
     DIRECTED = [False, True]  # [False] undirected only, [True] directed only
     return RUNS, DIRECTED, R_VALUES
