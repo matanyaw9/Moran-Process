@@ -31,17 +31,16 @@ marimo edit notebooks --headless --host 0.0.0.0 --port 2718 --token-password '<c
 then tunnel the port (`ssh -L 2718:<host>:2718 ...`) and open `http://localhost:2718`. `report.py` shows how one
 run went (verification, speed, Monte Carlo precision); `size_sweep.py`, `asymmetric_lungs.py`, `avian_shapes.py`
 and `fish_shapes.py` hold each family's science figures, with the runs to read listed in a `RUNS` cell. Batches from before
-2026-11-16 are read by the notebooks on `master`.
+2026-11-16 are archived in `<data>/archive/` and read as runs named `archive/<batch>` until their reruns are checked.
 
 ## Running a batch on WEXAC (LSF)
 
 The design (zoos, runs, dispatcher, seeds, files) is in [PIPELINE.md](PIPELINE.md). Data goes to
-`$MORAN_GRAPHS_DATA` (default `/home/labs/pilpel/matanyaw/moran-graphs-data`), never into the repo. Plan scripts in
-`plans/` dated before 2026-11-16 use the removed batch API and are kept as a record.
+`$MORAN_GRAPHS_DATA` (default `/home/labs/pilpel/matanyaw/moran-graphs-data`), never into the repo.
 
 1. **Write a plan script** in `plans/` that saves a zoo (graph recipes and a seed) and the runs on it (r values, n,
    seed, update rule, engine): `recipe`, `make_zoo`, `save_zoo`, `make_run`, `save_run` from `moran_graphs.plan`.
-   Copy `plans/2026-11-16-validation.py`, then `python plans/<script>.py`. Zoos and runs are frozen once saved
+   Copy one, e.g. `plans/2026-11-17-classical-31N.py`, then `python plans/<script>.py`. Zoos and runs are frozen once saved
    (`save_*` refuses to overwrite), so a change is a new name.
 2. **Run:**
    ```
