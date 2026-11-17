@@ -62,7 +62,7 @@ def _(mo):
 
 @app.cell
 def _():
-    RUNS = ["2026-10-07-asymmetric-lungs-size-sweep"]
+    RUNS = ["archive/2026-10-07-asymmetric-lungs-size-sweep"]
     R_VALUES = [1.1]  # the per-r figures need exactly one
     HUMAN_FLOW_RATIO = 0.326  # Kundu & Panchagnula 2023, the asymmetric_lung_graph default
     return RUNS, HUMAN_FLOW_RATIO, R_VALUES

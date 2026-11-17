@@ -69,7 +69,7 @@ def _(mo):
 
 @app.cell
 def _(LABELS):
-    RUNS = ["2026-10-25-avian-shape-sweep"]
+    RUNS = ["archive/2026-10-25-avian-shape-sweep"]
     R_VALUES = [1.1]  # the figures need exactly one
     # any two of "n_nodes", "n_parabronchi", "l_parabronchi"; N = n x l + 3 fixes the third
     X = "n_parabronchi"  # x axis of the lines, columns of the heatmaps

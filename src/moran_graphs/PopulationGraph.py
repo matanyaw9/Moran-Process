@@ -541,28 +541,29 @@ class PopulationGraph:
     def _largest_component_graph(n_nodes, n_edges, rng):
         """Uniform connected graph with N nodes and E > N edges, for sparse E.
 
-        Draws random graphs on n > N nodes until the largest component has exactly
+        Draws random graphs on n_drawn > N nodes until the largest component has exactly
         N nodes and E edges. Given its nodes and edge count, that component is
         equally likely to be any connected graph on them (how they are wired does
         not change the chance that they form the largest component), so the result
-        is exact. n and the edge probability give the largest component N nodes and
-        E edges on average.
+        is exact. n_drawn (the size drawn, not N) and the edge probability give the largest
+        component N nodes and E edges on average.
         """
         # In G(n, c / n) the largest component holds a fraction rho = 1 - exp(-c rho) of the
         # nodes and (c / 2)(2 - rho) edges per node; with c = -log(1 - rho) / rho, both depend
         # on rho alone.
         rho = brentq(lambda rho: -np.log1p(-rho) * (2 - rho) / (2 * rho) - n_edges / n_nodes,
                      1e-9, 1 - 1e-12)
-        n = round(n_nodes / rho)
-        edge_prob = -np.log1p(-rho) / rho / n
+        n_drawn = round(n_nodes / rho)
+        edge_prob = -np.log1p(-rho) / rho / n_drawn
         while True:
             # Pairs drawn with repeats, then self-loops and duplicates dropped: given how many
             # distinct pairs are left, every set of that many is equally likely, which is all
             # exactness needs.
-            ends = np.sort(rng.integers(n, size=(rng.binomial(n * (n - 1) // 2, edge_prob), 2)), axis=1)
+            n_pairs = rng.binomial(n_drawn * (n_drawn - 1) // 2, edge_prob)
+            ends = np.sort(rng.integers(n_drawn, size=(n_pairs, 2)), axis=1)
             ends = ends[ends[:, 0] != ends[:, 1]]
-            u, v = np.divmod(np.unique(ends[:, 0] * n + ends[:, 1]), n)
-            W = csr_array((np.ones(len(u)), (u, v)), shape=(n, n))
+            u, v = np.divmod(np.unique(ends[:, 0] * n_drawn + ends[:, 1]), n_drawn)
+            W = csr_array((np.ones(len(u)), (u, v)), shape=(n_drawn, n_drawn))
             _, component = connected_components(W, directed=False)
             sizes = np.bincount(component)
             largest = sizes.argmax()

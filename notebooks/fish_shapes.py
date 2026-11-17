@@ -81,7 +81,7 @@ def _(mo):
 
 @app.cell
 def _():
-    RUNS = ["2026-10-25-fish-shape-sweep"]
+    RUNS = ["archive/2026-10-25-fish-shape-sweep"]
     R_VALUES = [1.1]  # the figures need exactly one
     return RUNS, R_VALUES
 

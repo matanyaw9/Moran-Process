@@ -88,8 +88,8 @@ def print_run(name):
 
 def print_run_report(name):
     """How the run went: what you waited, CPU time, block lengths, how many workers got work, and
-    the tail. Block seconds are time inside simulate() only, so the start of a block is
-    approximated as its arrival minus its seconds."""
+    the tail. Block seconds are the worker's time on the block (simulating and summing), so the
+    start of a block is approximated as its arrival minus its seconds."""
     report = load_report(name)
     blocks, speed = report["blocks"], report["speed"]
     submissions = json.loads((run_dir(name) / "submissions.json").read_text())

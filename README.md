@@ -53,7 +53,7 @@ The design (zoos, runs, dispatcher, seeds, files) is in [PIPELINE.md](PIPELINE.m
 3. **Optional, a zoo alone:** `python -m moran_graphs.hpc zoo <zoo> --workers K` builds a zoo without running
    anything, to look at its graphs first.
 4. **Watch:** `python -m moran_graphs.hpc status <run>` (or `<zoo>`). **Recover:** if the dispatcher stopped, `resume <run>
-   --workers K` hands out only the runs missing from `results.jsonl`; `finalize <run>` rewrites the report by hand.
+   --workers K` hands out only the runs missing from `results.jsonl`; `finalize <run>` rewrites the report (in a job or on an inode: a big run's finalize takes minutes and GBs).
 5. **Read:** `<data>/runs/<run>/report/` holds `verification.txt` (read it first), `results.parquet` (one row per graph
    and r), `nodes.parquet` (per start node), `histograms.parquet` (fixation time histograms) and `blocks.parquet`
    (timing). `hpc.load_report("<run>")` loads them with `speed.json`; graph properties are in

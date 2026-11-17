@@ -27,7 +27,7 @@ model that was off by up to 196x, so a few chunks ran for hours on one core (fis
                   candidates/         graph attempts while the zoo is being built, removed after
 <data>/runs/<run>/run.json            zoo, r_values, n, update_rule, engine, seed, max_steps. Written once
                   dispatcher.json     ip, port, token of the live dispatcher
-                  submissions.json    LSF job ids of each submission
+                  submissions.json    each launch: LSF job ids, the code's commit, uncommitted changes, engine build time
                   results.jsonl       one line per finished block, append-only: the record of the run
                   report/             results.parquet, nodes.parquet, histograms.parquet, blocks.parquet,
                                       verification.txt/.json, speed.json, written by finalize

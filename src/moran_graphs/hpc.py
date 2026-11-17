@@ -34,6 +34,7 @@ import pandas as pd
 import scipy.sparse as sp
 
 from moran_graphs.PopulationGraph import graph_size
+from moran_graphs import _engine
 from moran_graphs.engine import CENSORED, ENGINES, EXTINCT, FIXED, HIST_BINS, summarize_block
 from moran_graphs.plan import (attempt_seeds, block_inputs, build_candidate, cells, graph_properties, load_run,
                                load_zoo, read_graph, run_dir, select_graphs, write_atomic, write_zoo_graphs,
@@ -45,7 +46,8 @@ RESERVE_WORKERS = 4  # idle workers kept waiting while tasks are out, in case on
 WAIT_SECONDS = 10  # how long a waiting worker sleeps before asking again
 IDLE_LIMIT = 3 * 3600  # no block out and no worker asking for this long: the dispatcher gives up
 WORKER_MEMORY_MB = 1000
-JOB_MEMORY_MB = 8000  # the dispatcher: it writes the zoo's files and the report
+BLOCK_COLUMNS = ("cell_idx", "start", "stop", "worker", "host", "seconds", "received")  # blocks.parquet
+JOB_MEMORY_MB = 8000  # the dispatcher: the zoo's files and the report (respiratory sweep: 1.7 GB in finalize)
 
 
 def _write_json(path, value):
@@ -80,10 +82,10 @@ def _bsub(directory, job_name, args, queue, memory_mb, array=None, wait=None):
     return match.group(1)
 
 
-def _record_submission(directory, **job_ids):
+def _record_submission(directory, version, **job_ids):
     path = directory / "submissions.json"
     submissions = json.loads(path.read_text()) if path.exists() else []
-    _write_json(path, submissions + [{"time": time.time(), **job_ids, **_code_version()}])
+    _write_json(path, submissions + [{"time": time.time(), **job_ids, **version}])
 
 
 def _code_version():
@@ -93,7 +95,9 @@ def _code_version():
     commit = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
     changes = subprocess.run([*git, "status", "--porcelain", "--", ":/src", ":/rust/engine"],  # ":/" = repo root
                              capture_output=True, text=True, check=True).stdout
-    return {"commit": commit, "dirty": bool(changes)}
+    # the compiled engine is what runs, and a Rust commit without `uv sync` leaves it stale
+    engine_built = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(os.path.getmtime(_engine.__file__)))
+    return {"commit": commit, "dirty": bool(changes), "engine_built": engine_built}
 
 
 def _kill_workers(directory):
@@ -136,6 +140,7 @@ def submit_zoo(name, workers, local=False, queue="gsla-cpu", memory_mb=WORKER_ME
     if _zoo_complete(name):
         print(f"zoo {name} is built already")
         return
+    _refuse_second_dispatcher(zoo_dir(name))
     _claim_zoo(name, f"zoo {name}")
     _launch(name, workers, local, queue, memory_mb, zoo_only=True)
 
@@ -145,7 +150,7 @@ def submit_run(name, workers, local=False, queue="gsla-cpu", memory_mb=WORKER_ME
     out the blocks, then writes the report. Local runs return the report."""
     if (run_dir(name) / "results.jsonl").exists():
         raise FileExistsError(f"{name} has results already: use resume")
-    _refuse_second_dispatcher(name)
+    _refuse_second_dispatcher(run_dir(name))
     zoo = load_run(name)["zoo"]
     if not _zoo_complete(zoo):
         _claim_zoo(zoo, name)
@@ -155,16 +160,16 @@ def submit_run(name, workers, local=False, queue="gsla-cpu", memory_mb=WORKER_ME
 def resume(name, workers, local=False, queue="gsla-cpu", memory_mb=WORKER_MEMORY_MB):
     """Continues a run whose dispatcher stopped: a new one finishes the zoo if needed and hands out
     every run results.jsonl lacks."""
-    _refuse_second_dispatcher(name)
+    _refuse_second_dispatcher(run_dir(name))
     return _launch(name, workers, local, queue, memory_mb)
 
 
-def _refuse_second_dispatcher(name):
-    """Two dispatchers of one run would hand out the same runs into one results.jsonl. A dispatcher
-    that does not answer may still be pending, suspended or busy, so LSF has the last word."""
-    state = _dispatcher_state(name)
-    if _live_status(run_dir(name)) is not None or state not in (None, "DONE", "EXIT"):
-        raise RuntimeError(f"{name} has a dispatcher ({state or 'answering'}): wait for it, or bkill it first")
+def _refuse_second_dispatcher(directory):
+    """Two dispatchers of one run (or zoo build) would hand out the same work into the same files. A
+    dispatcher that does not answer may still be pending, suspended or busy, so LSF has the last word."""
+    state = _dispatcher_state(directory)
+    if _live_status(directory) is not None or state not in (None, "DONE", "EXIT"):
+        raise RuntimeError(f"{directory.name} has a dispatcher ({state or 'answering'}): wait for it, or bkill it first")
 
 
 def _launch(name, workers, local, queue, memory_mb, zoo_only=False):
@@ -172,13 +177,14 @@ def _launch(name, workers, local, queue, memory_mb, zoo_only=False):
     (directory / "logs").mkdir(parents=True, exist_ok=True)
     (directory / "dispatcher.json").unlink(missing_ok=True)  # a stale address would mislead the workers
     args = f"{name} --zoo" if zoo_only else name
+    version = _code_version()  # before any job exists: if git fails, nothing runs unrecorded
     if not local:
         dispatcher_job = _bsub(directory, f"{name}_dispatcher", f"dispatcher {args}", queue, JOB_MEMORY_MB)
         workers_job = _bsub(directory, f"{name}_worker", f"worker {args}", queue, memory_mb, array=workers,
                             wait=f"started({dispatcher_job})")
-        _record_submission(directory, dispatcher=dispatcher_job, workers=workers_job, n_workers=workers)
+        _record_submission(directory, version, dispatcher=dispatcher_job, workers=workers_job, n_workers=workers)
         return None
-    _record_submission(directory, local=True, n_workers=workers)
+    _record_submission(directory, version, local=True, n_workers=workers)
     command = [sys.executable, "-u", "-m", "moran_graphs.hpc", "worker", *args.split()]
     processes = [subprocess.Popen(command, env={**os.environ, "LSB_JOBINDEX": str(index)})
                  for index in range(1, workers + 1)]
@@ -204,10 +210,10 @@ def _live_status(directory):
         return None
 
 
-def _dispatcher_state(name):
-    """LSF state (PEND, RUN, DONE, EXIT) of the run's latest dispatcher job; None after a --local
-    launch, before any launch, or on a computer without LSF."""
-    path = run_dir(name) / "submissions.json"
+def _dispatcher_state(directory):
+    """LSF state (PEND, RUN, DONE, EXIT, ...) of the latest dispatcher job launched from a run's (or
+    zoo's) folder; None after a --local launch, before any launch, or on a computer without LSF."""
+    path = directory / "submissions.json"
     launches = json.loads(path.read_text()) if path.exists() else []
     if not launches or "dispatcher" not in launches[-1]:
         return None
@@ -251,14 +257,17 @@ def status(name):
     run = load_run(name)
     graphs = zoo_dir(run["zoo"]) / "graphs.parquet"
     total = cells(run, pd.read_parquet(graphs))["n_runs"].sum() if graphs.exists() else None
-    done = sum(block["stop"] - block["start"] for block in _read_results(run_dir(name) / "results.jsonl")[0])
-    progress = f"{done:,} of {total:,} runs" if total else "its zoo is not built yet"
     verification = run_dir(name) / "report" / "verification.json"
-    state = _dispatcher_state(name)
-    if done == total and verification.exists():
+    state = _dispatcher_state(run_dir(name))
+    results = run_dir(name) / "results.jsonl"
+    # finalize writes verification.json last, so a report newer than the results covers all of them
+    if verification.exists() and results.stat().st_mtime <= verification.stat().st_mtime and state not in ("PEND", "RUN"):
         overall = json.loads(verification.read_text())["overall"]
         print(f"{name}: done, all {total:,} runs, verification {overall}; report in {verification.parent}")
-    elif state == "PEND":
+        return
+    done = _runs_done(results)
+    progress = f"{done:,} of {total:,} runs" if total else "its zoo is not built yet"
+    if state == "PEND":
         print(f"{name}: waiting in the LSF queue for the dispatcher to start; {progress}")
     elif state in ("SSUSP", "USUSP", "PSUSP"):
         print(f"{name}: the dispatcher is suspended by LSF ({state}); it goes on when LSF resumes it; {progress}")
@@ -460,12 +469,10 @@ class _Dispatcher:
 
     def _replay(self):
         """Resume: the runs in results.jsonl are done; every other run of each cell is still to do."""
-        blocks, partial = _read_results(self.results)
-        if partial:  # drop the half-written line, so the next appended line starts on a line of its own
-            text = self.results.read_text()
-            self.results.write_text(text[:text.rfind("\n") + 1])
+        if _partial_last_line(self.results):  # so the next appended line starts on a line of its own
+            _drop_partial_last_line(self.results)
         done = defaultdict(list)
-        for block in blocks:
+        for block in _blocks(self.results):
             done[block["cell_idx"]].append((block["start"], block["stop"]))
             self._count(block["cell_idx"], block["stop"] - block["start"], block["seconds"])
         for cell, ranges in done.items():
@@ -500,11 +507,13 @@ class _Dispatcher:
         # so the worker that brings the last graph attempt gets the next round at once. socketserver
         # swallows errors raised here, but the main loop calls advance() too and raises them there.
         self.advance()
-        task = None if self.error else self._next_task(worker)
+        if self.error:
+            return {"stop": True}
+        task = self._next_task(worker)
         if task is not None:
             self.waiting.discard(worker)
             return {"task": task}
-        if not self.error and (self.building_graphs or self.in_flight and (worker in self.waiting or len(self.waiting) < RESERVE_WORKERS)):
+        if self.building_graphs or (self.in_flight and (worker in self.waiting or len(self.waiting) < RESERVE_WORKERS)):
             self.waiting.add(worker)
             return {"wait": WAIT_SECONDS}
         self.waiting.discard(worker)
@@ -617,12 +626,52 @@ class _Dispatcher:
         return status
 
 
-def _read_results(path):
-    """The blocks in results.jsonl, and whether its last line was half-written (a crash during the
-    write): that line is left out. Any other bad line raises."""
-    text = path.read_text() if path.exists() else ""
-    complete = text[:text.rfind("\n") + 1]
-    return [json.loads(line) for line in complete.splitlines()], len(complete) < len(text)
+def _blocks(path):
+    """The blocks of results.jsonl, one line at a time: the file of a large run does not fit in
+    memory once parsed. A half-written last line (a crash during the write) is left out; any other
+    bad line raises."""
+    if not path.exists():
+        return
+    with path.open() as file:
+        for line in file:
+            if line.endswith("\n"):
+                yield json.loads(line)
+
+
+def _partial_last_line(path):
+    if not path.exists() or path.stat().st_size == 0:
+        return False
+    with path.open("rb") as file:
+        file.seek(-1, os.SEEK_END)
+        return file.read(1) != b"\n"
+
+
+def _drop_partial_last_line(path):
+    """Truncates results.jsonl after its last newline, reading backwards in chunks."""
+    with path.open("rb+") as file:
+        position = file.seek(0, os.SEEK_END)
+        while position > 0:
+            step = min(1 << 16, position)
+            position -= step
+            file.seek(position)
+            newline = file.read(step).rfind(b"\n")
+            if newline >= 0:
+                file.truncate(position + newline + 1)
+                return
+        file.truncate(0)
+
+
+def _runs_done(path):
+    """Runs in results.jsonl, read from the start of each line only: _accept writes cell_idx, start and
+    stop first, and parsing every per-node row would take minutes on the login node."""
+    done = 0
+    if path.exists():
+        with path.open() as file:
+            for line in file:
+                if line.endswith("\n"):
+                    match = re.match(r'\{"cell_idx": \d+, "start": (\d+), "stop": (\d+)', line)
+                    done += int(match.group(2)) - int(match.group(1))
+    return done
 
 
 def _address(directory, wait=0):
@@ -743,12 +792,15 @@ def _check(ok, name, good, bad, level="FAIL"):
 
 def _sum_blocks(blocks):
     """The exact totals of a run's blocks: per (cell, start node, outcome) the counts and sums, per
-    (cell, outcome) the steps histogram and the extremes, and per cell the ranges of its blocks."""
+    (cell, outcome) the steps histogram and the extremes, per cell the ranges of its blocks, and per
+    block only what blocks.parquet keeps: the blocks stream past, so memory follows the totals."""
     totals = defaultdict(lambda: [0] * 5)  # (cell, node, outcome): count, steps, steps^2, changes, changes^2
     hists = defaultdict(lambda: [0] * HIST_BINS)  # (cell, outcome)
     extremes = {}  # (cell, outcome): [min steps, max steps]
     ranges = defaultdict(list)  # cell: (start, stop) of its blocks
+    kept = []
     for block in blocks:
+        kept.append({key: block[key] for key in BLOCK_COLUMNS})
         cell = block["cell_idx"]
         ranges[cell].append((block["start"], block["stop"]))
         for node, outcome, *values in block["rows"]:
@@ -760,7 +812,7 @@ def _sum_blocks(blocks):
         for outcome, low, high in block["extremes"]:
             known = extremes.get((cell, outcome), [low, high])
             extremes[cell, outcome] = [min(known[0], low), max(known[1], high)]
-    return totals, hists, extremes, ranges
+    return totals, hists, extremes, ranges, kept
 
 
 def finalize(name):
@@ -771,8 +823,9 @@ def finalize(name):
     graphs = pd.read_parquet(zoo_dir(run["zoo"]) / "graphs.parquet")
     table = cells(run, graphs)
     graph_idx, r_value = table["graph_idx"].to_numpy(), table["r"].to_numpy()
-    blocks, partial = _read_results(run_dir(name) / "results.jsonl")
-    totals, hists, extremes, ranges = _sum_blocks(blocks)
+    path = run_dir(name) / "results.jsonl"
+    partial = _partial_last_line(path)
+    totals, hists, extremes, ranges, blocks = _sum_blocks(_blocks(path))
     by_cell = defaultdict(lambda: [0] * 5)  # (cell, outcome), summed over start nodes
     by_node = defaultdict(dict)  # (cell, node): {outcome: totals}
     for (cell, node, outcome), total in totals.items():
@@ -829,9 +882,7 @@ def finalize(name):
         for (cell, outcome), counts in sorted(hists.items())
     ], columns=["graph_idx", "r", "outcome", "steps_min", "steps_max", "steps_hist"]).merge(
         graphs[["graph_idx", "hash"]], on="graph_idx"), report / "histograms.parquet")
-    keys = ("cell_idx", "start", "stop", "worker", "host", "seconds", "received")
-    _write_parquet(pd.DataFrame([{key: block[key] for key in keys} for block in blocks], columns=list(keys)),
-                   report / "blocks.parquet")
+    _write_parquet(pd.DataFrame(blocks, columns=list(BLOCK_COLUMNS)), report / "blocks.parquet")
 
     n_runs = table["n_runs"].to_numpy()
     bad = []

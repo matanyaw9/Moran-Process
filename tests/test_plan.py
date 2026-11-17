@@ -85,3 +85,19 @@ def test_make_run_refuses_what_cannot_run():
         plan.make_run("x", "zoo", [1.1, 1.1], 10, seed=1)
     with pytest.raises(ValueError, match="max_steps"):
         plan.make_run("x", "zoo", [1.1], 10, seed=1, max_steps=0)
+
+
+@pytest.mark.parametrize("n_nodes, n_edges", [(4, 4), (5, 6)])  # one cycle; a component of a bigger graph
+def test_random_graph_is_uniform_over_connected_labeled_graphs(n_nodes, n_edges):
+    import itertools
+    from scipy import stats
+    import networkx as nx
+    pairs = list(itertools.combinations(range(n_nodes), 2))
+    graphs = [frozenset(edges) for edges in itertools.combinations(pairs, n_edges)
+              if nx.is_connected(nx.Graph(list(edges)).__class__(edges)) and len({u for e in edges for u in e}) == n_nodes]
+    rng = np.random.default_rng(1)
+    draws = [frozenset(tuple(sorted(e)) for e in PopulationGraph.random_graph(n_nodes, n_edges, seed=rng).graph.edges())
+             for _ in range(50 * len(graphs))]
+    counts = np.array([draws.count(g) for g in graphs])
+    assert counts.sum() == len(draws)  # every draw is a connected graph with these N and E
+    assert stats.chisquare(counts).pvalue > 1e-3

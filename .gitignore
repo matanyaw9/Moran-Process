@@ -17,5 +17,3 @@ rust/exact/numeric-solve
 # marimo session caches (cell outputs)
 __marimo__/
 
-# Batch plans: a local scratch file between plans/<batch>.py and submit; the record is <data>/<batch>/plan.json
-plans/*.json
