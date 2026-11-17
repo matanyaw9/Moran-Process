@@ -4,6 +4,9 @@ from math import comb
 
 import networkx as nx
 import numpy as np
+from scipy.optimize import brentq
+from scipy.sparse import csr_array
+from scipy.sparse.csgraph import connected_components
 
 TRACHEA_DIAMETER_MM = 20.0  # Kundu & Panchagnula 2023, Methods
 
@@ -472,33 +475,28 @@ class PopulationGraph:
             category="Fish gill",
         )
 
-    # TODO ensure this is correctly uniformly random. 
     @classmethod
     def random_graph(
         cls,
         n_nodes: int,
         n_edges: int,
         seed=None,
-        max_tries: int = 100,
-        mixing_steps: int | None = None,
     )-> "PopulationGraph":
         """
         Samples a graph uniformly from all CONNECTED labeled graphs with N nodes
-        and E edges (a disconnected population can never fixate).
+        and E edges (a disconnected population can never fixate). Every case is exact.
 
-        - E = N - 1: the graph is a tree, drawn exactly via a random Pruefer sequence.
-        - Otherwise: draw G(N, E) and reject until connected, which is exact. Near
-          the tree limit almost every draw is disconnected (N=60, E=64 connects
-          ~0 times in 2000), so after max_tries it falls back to an MCMC chain
-          whose stationary distribution is uniform on the same set.
+        - E = N - 1: a tree, from a random Pruefer sequence.
+        - E = N: one cycle, see _unicyclic_graph.
+        - Sparse E: G(N, E) is almost never connected (N=60, E=64 connects ~0
+          times in 2000), see _largest_component_graph.
+        - Otherwise: draw G(N, E) and reject until connected.
 
         Args:
             n_nodes (int): Number of nodes N.
             n_edges (int): Number of edges E, with N - 1 <= E <= N(N - 1) / 2.
             seed: None, an int or a np.random.Generator (pass a Generator to draw
                 several independent graphs from one stream).
-            max_tries (int): G(N, E) draws before switching to MCMC.
-            mixing_steps (int): MCMC steps; defaults to 20 * E.
         """
         max_edges = n_nodes * (n_nodes - 1) // 2
         if not n_nodes - 1 <= n_edges <= max_edges:
@@ -510,52 +508,70 @@ class PopulationGraph:
 
         if n_edges == n_nodes - 1:
             G = nx.random_labeled_tree(n_nodes, seed=rng)
+        elif n_edges == n_nodes:
+            G = cls._unicyclic_graph(n_nodes, rng)
+        elif n_nodes * np.exp(-2 * n_edges / n_nodes) > 1:
+            # G(N, E) has more than one isolated node on average, so its draws are rarely connected.
+            G = cls._largest_component_graph(n_nodes, n_edges, rng)
         else:
-            for _ in range(max_tries):
+            G = nx.gnm_random_graph(n_nodes, n_edges, seed=rng)
+            while not nx.is_connected(G):
                 G = nx.gnm_random_graph(n_nodes, n_edges, seed=rng)
-                if nx.is_connected(G):
-                    break
-            else:
-                G = cls._connected_gnm_mcmc(
-                    n_nodes, n_edges, rng, mixing_steps or 20 * n_edges
-                )
 
         return cls(G, f"random_n{n_nodes}_e{n_edges}", category="Random")
 
     @staticmethod
-    def _connected_gnm_mcmc(n_nodes, n_edges, rng, n_steps):
-        """Edge-swap chain on connected graphs with n_nodes nodes and n_edges edges.
+    def _unicyclic_graph(n_nodes, rng):
+        """Uniform connected graph with N nodes and N edges, i.e. exactly one cycle.
 
-        Each step moves one uniformly chosen edge to one uniformly chosen non-edge
-        and undoes it if that disconnects the graph. The proposal is symmetric, so
-        the chain's stationary distribution is uniform over connected graphs.
+        A random tree plus a random non-edge gives each such graph once for every
+        edge of its cycle (deleting any of them leaves a spanning tree), so with
+        probability proportional to the cycle length L. Keeping it with probability
+        3 / L (3 is the shortest cycle) makes every graph equally likely.
         """
+        while True:
+            G = nx.random_labeled_tree(n_nodes, seed=rng)
+            u, v = rng.choice(n_nodes, size=2, replace=False).tolist()
+            cycle_length = nx.shortest_path_length(G, u, v) + 1
+            if cycle_length > 2 and rng.random() < 3 / cycle_length:  # 2: (u, v) is already an edge
+                G.add_edge(u, v)
+                return G
 
-        def random_non_edge():
-            while True:
-                u, v = rng.choice(n_nodes, size=2, replace=False)
-                if not G.has_edge(u, v):
-                    return int(u), int(v)
+    @staticmethod
+    def _largest_component_graph(n_nodes, n_edges, rng):
+        """Uniform connected graph with N nodes and E > N edges, for sparse E.
 
-        # Start connected: a random spanning tree plus random extra edges.
-        G = nx.random_labeled_tree(n_nodes, seed=rng)
-        while G.number_of_edges() < n_edges:
-            G.add_edge(*random_non_edge())
-
-        edges = list(G.edges)
-        for _ in range(n_steps):
-            i = rng.integers(n_edges)
-            old = edges[i]
-            new = random_non_edge()
-            G.remove_edge(*old)
-            G.add_edge(*new)
-            # G was connected, so it still is iff old's endpoints are still joined.
-            if nx.has_path(G, *old):
-                edges[i] = new
-            else:
-                G.remove_edge(*new)
-                G.add_edge(*old)
-        return G
+        Draws random graphs on n > N nodes until the largest component has exactly
+        N nodes and E edges. Given its nodes and edge count, that component is
+        equally likely to be any connected graph on them (how they are wired does
+        not change the chance that they form the largest component), so the result
+        is exact. n and the edge probability give the largest component N nodes and
+        E edges on average.
+        """
+        # In G(n, c / n) the largest component holds a fraction rho = 1 - exp(-c rho) of the
+        # nodes and (c / 2)(2 - rho) edges per node; with c = -log(1 - rho) / rho, both depend
+        # on rho alone.
+        rho = brentq(lambda rho: -np.log1p(-rho) * (2 - rho) / (2 * rho) - n_edges / n_nodes,
+                     1e-9, 1 - 1e-12)
+        n = round(n_nodes / rho)
+        edge_prob = -np.log1p(-rho) / rho / n
+        while True:
+            # Pairs drawn with repeats, then self-loops and duplicates dropped: given how many
+            # distinct pairs are left, every set of that many is equally likely, which is all
+            # exactness needs.
+            ends = np.sort(rng.integers(n, size=(rng.binomial(n * (n - 1) // 2, edge_prob), 2)), axis=1)
+            ends = ends[ends[:, 0] != ends[:, 1]]
+            u, v = np.divmod(np.unique(ends[:, 0] * n + ends[:, 1]), n)
+            W = csr_array((np.ones(len(u)), (u, v)), shape=(n, n))
+            _, component = connected_components(W, directed=False)
+            sizes = np.bincount(component)
+            largest = sizes.argmax()
+            inside = component[u] == largest
+            if sizes[largest] == n_nodes and inside.sum() == n_edges:
+                index = np.cumsum(component == largest) - 1  # the component's nodes renumbered 0..N-1
+                G = nx.empty_graph(n_nodes)
+                G.add_edges_from(zip(index[u[inside]].tolist(), index[v[inside]].tolist()))
+                return G
 
     @classmethod
     def sample_random_graphs(

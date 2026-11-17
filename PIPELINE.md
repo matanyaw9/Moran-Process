@@ -142,4 +142,4 @@ save_run(make_run("avian-shapes-pilot", zoo="avian-shapes", r_values=[1.1], n=10
 
 ## Later
 
-dB; the random_graph sampler; node roles (trachea, alveolus) from the factories.
+dB; node roles (trachea, alveolus) from the factories.
