@@ -270,20 +270,19 @@ def status(name):
     done = sum(block["stop"] - block["start"] for block in _read_results(run_dir(name) / "results.jsonl")[0])
     verification = run_dir(name) / "report" / "verification.json"
     state = _dispatcher_state(name)
-    if not total:
-        _show(name, "stopped, its zoo is not built yet")
-    elif done == total and verification.exists():
+    unbuilt = () if total else ("its zoo is not built yet",)
+    if done == total and verification.exists():
         overall = json.loads(verification.read_text())["overall"]
         _show(name, f"done, verification {overall}", done, total, f"report in {verification.parent}")
     elif state == "PEND":
-        _show(name, "waiting in the LSF queue for the dispatcher to start", done, total)
+        _show(name, "waiting in the LSF queue for the dispatcher to start", done, total, *unbuilt)
     elif state == "RUN":
-        _show(name, "writing the report" if done == total else "the dispatcher is starting", done, total)
+        _show(name, "writing the report" if done == total else "the dispatcher is starting", done, total, *unbuilt)
     elif done == total:
         _show(name, "all runs are in but there is no report", done, total,
               f"python -m moran_graphs.hpc finalize {name}")
     else:
-        _show(name, "stopped", done, total, f"python -m moran_graphs.hpc resume {name} --workers K")
+        _show(name, "stopped", done, total, *unbuilt, f"python -m moran_graphs.hpc resume {name} --workers K")
 
 
 # --- dispatcher --------------------------------------------------------------------------------------
