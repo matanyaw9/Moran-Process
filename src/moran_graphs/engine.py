@@ -46,6 +46,10 @@ def simulate(W, initial, r, seeds, update_rule="Bd", max_steps=10**10, skip_null
     (FIXED, EXTINCT, or CENSORED when max_steps is reached), steps (Moran steps, including those that
     change nothing) and n_changes (steps in which a node changed type).
 
+    update_rule="Bd": reproducer i by fitness, offspring onto j with prob W[i, j] / sum_k W[i, k].
+    update_rule="dB": dying node i uniformly, parent j with prob f_j W[j, i] / sum_k f_k W[k, i]
+    (raw weights, as in Allen et al. 2017).
+
     skip_null_steps=True (Bd only) draws the number of steps that change nothing instead of
     simulating them: the same distribution, but different numbers from the same seeds.
     """

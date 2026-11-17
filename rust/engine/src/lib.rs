@@ -4,7 +4,7 @@ pub mod moran;
 mod python {
     use crate::moran::{self, Rule};
     use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
-    use pyo3::exceptions::{PyNotImplementedError, PyValueError};
+    use pyo3::exceptions::PyValueError;
     use pyo3::prelude::*;
 
     #[pyfunction]
@@ -23,9 +23,8 @@ mod python {
     ) -> PyResult<(Bound<'py, PyArray1<i8>>, Bound<'py, PyArray1<u64>>, Bound<'py, PyArray1<u64>>)> {
         let rule = match update_rule {
             "Bd" => Rule::Bd,
-            // Implemented and tested in moran.rs; blocked until the dB definition
-            // (raw vs row-normalized weights) is settled.
-            "dB" => return Err(PyNotImplementedError::new_err("dB is not available yet")),
+            "dB" if skip_null_steps => return Err(PyValueError::new_err("skip_null_steps is Bd only")),
+            "dB" => Rule::Db,
             _ => return Err(PyValueError::new_err("update_rule must be 'Bd' or 'dB'")),
         };
         let (indptr, indices, weights) = (indptr.as_slice()?, indices.as_slice()?, weights.as_slice()?);
