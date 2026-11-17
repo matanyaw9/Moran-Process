@@ -32,13 +32,13 @@ Data lives outside the repo (path from config), never inside it.
 
 ## Core design decisions (flag code that breaks these)
 - **Graph = weights + node attributes + recipe, nothing computed.** W is a
-  `scipy.sparse.csr_matrix`, row-normalized when the engine uses it. Unweighted means all
+  `scipy.sparse.csr_matrix`, row-normalized by Bd; dB uses raw in-weights. Unweighted means all
   weights equal to 1; directed means W is not symmetric (no `directed` flag).
   `node_attrs: dict[str, np.ndarray]` for roles such as trachea/bronchus/alveolus.
   `recipe = (factory_name, kwargs)` uses the factory's own kwarg names, so any graph
   can be rebuilt from its recipe.
-- **Identity is a hash** (Weisfeiler-Lehman, weight-aware). Properties, results and runs
-  all join on `(hash, r)`.
+- **Identity is a hash** (Weisfeiler-Lehman, weight-aware). Properties join on `hash`; results
+  join on `(hash, r, update_rule)`, and `plots.load()` refuses runs that mix update rules.
 - **Properties are computed separately**, never at construction, and stored as a table.
 - **One measurement interface**: `simulate(W, initial, r, seeds, update_rule, max_steps)` returns per-run
   arrays (outcome, steps, n_changes); every engine in `ENGINES` has this signature, and a run names one. A later
@@ -59,7 +59,7 @@ Data lives outside the repo (path from config), never inside it.
   an extinction. Mean time is conditional on fixation; say so wherever it is computed.
 - **Seeding**: every random draw traces back to a seed recorded in the output.
 - **Update rules**: Bd = pick reproducer by fitness, then neighbor by W row.
-  dB = pick dying node uniformly, then parent among in-neighbors by fitness x weight.
+  dB = pick dying node i uniformly, then parent j with prob f_j W[j,i] / sum_k f_k W[k,i] (raw weights).
   Check that the direction of W is used consistently in both.
 - **Out-degree 0** (directed graphs): a wasted step, not an error, in every engine.
 

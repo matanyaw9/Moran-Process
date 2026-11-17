@@ -656,7 +656,7 @@ mod tests {
     }
 
     // dB on the complete graph is a birth-death chain whose ratios telescope to
-    // rho = (N-1)/N * (1 - 1/r) / (1 - r^-(N-1)). Checks exact_db itself, then the engine.
+    // fixation_prob = (N-1)/N * (1 - 1/r) / (1 - r^-(N-1)). Checks exact_db itself, then the engine.
     #[test]
     fn db_complete_graph_matches_formula() {
         let (n, r, reps) = (8, 2.0_f64, 20_000);
@@ -667,7 +667,7 @@ mod tests {
     }
 
     // On the broom (hub with 4 leaves, one leaf carrying a pendant node) the raw-weight
-    // convention used here gives rho 0.296 at r=2, row-normalized weights 0.317, a gap of
+    // convention used here gives fixation_prob 0.296 at r=2, row-normalized weights 0.317, a gap of
     // ~5 tolerances at 200k runs. The plain star cannot tell them apart: every dying node's
     // candidate parents there have equal out-degree.
     #[test]

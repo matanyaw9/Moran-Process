@@ -43,8 +43,8 @@ def test_negative_weights_and_update_rule_errors():
     W = sp.csr_matrix(([-1.0], ([0], [0])), shape=(1, 1))
     with pytest.raises(ValueError, match="W"):
         simulate(W, np.array([True, False]), 1.0, np.array([], dtype=np.uint64))
-    with pytest.raises(NotImplementedError):
-        simulate(complete(2), initial(2), 1.0, np.array([1], dtype=np.uint64), update_rule="dB")
+    with pytest.raises(ValueError, match="skip_null_steps"):
+        simulate(complete(2), initial(2), 1.0, np.array([1], dtype=np.uint64), update_rule="dB", skip_null_steps=True)
     with pytest.raises(ValueError, match="update_rule"):
         simulate(complete(2), initial(2), 1.0, np.array([1], dtype=np.uint64), update_rule="bad")
 

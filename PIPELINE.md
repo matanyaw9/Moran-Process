@@ -62,8 +62,9 @@ simulate(W, initial, r, seeds, update_rule="Bd", max_steps=10**10)
 Engines are entries of `engine.ENGINES`: `"rust"`, `"rust-skip"` (null-step skipping, Bd only: same
 distribution, different use of random numbers, so different numbers from the same seeds) and
 `"python"` (slow reference for tests). A run names one engine. Bd: reproducer by fitness, then a
-neighbour by the W row. dB: dying node uniform, then a parent among in-neighbours by fitness x weight
-(blocked until the weight definition is settled). Out-degree 0: a wasted step, not an error.
+neighbour by the W row. dB: dying node i uniform, then a parent j among in-neighbours with probability
+f_j W[j, i] / sum_k f_k W[k, i] (raw weights, as in Allen et al. 2017); `"rust"` only. Out-degree 0:
+a wasted step, not an error.
 
 ## Block results (exact)
 
@@ -144,4 +145,4 @@ save_run(make_run("avian-shapes-pilot", zoo="avian-shapes", r_values=[1.1], n=10
 
 ## Later
 
-dB; node roles (trachea, alveolus) from the factories.
+Node roles (trachea, alveolus) from the factories.
