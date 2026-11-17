@@ -225,58 +225,71 @@ def _dispatcher_state(directory):
     return out.stdout.strip() or None
 
 
-def _progress(live):
-    """A live dispatcher's status in words."""
+def _show(title, state, done=None, total=None, *details):
+    """The status layout: a title line, a bar of the runs done (if the total is known), then details."""
+    print(f"{title}   {state}")
+    if total:
+        filled = 30 * done // total
+        print(f"[{'#' * filled}{'.' * (30 - filled)}] {done / total:6.1%}   {done:,} of {total:,} runs")
+    for line in details:
+        print(line)
+
+
+def _show_live(title, live):
+    """A live dispatcher's status."""
     parts = []
+    if "runs_total" in live:
+        parts.append(f"{live['cells_done']:,} of {live['cells_total']:,} cells done")
     if live["graphs_left"]:
         parts.append(f"building the zoo, {live['graphs_left']:,} graph attempts left")
     if live["properties_left"]:
         parts.append(f"{live['properties_left']:,} graphs' properties left")
-    if "runs_total" in live:
-        parts.append(f"{live['runs_done']:,} of {live['runs_total']:,} runs "
-                     f"({live['runs_done'] / live['runs_total']:.1%}), {live['cells_done']:,} of "
-                     f"{live['cells_total']:,} cells done")
-    return (f"running: {'; '.join(parts) or 'finishing'}; {live['tasks_out']} tasks out, {live['workers_last_minute']} "
-            f"workers in the last minute, {live['elapsed_seconds'] / 60:.0f} min elapsed")
+    parts.append(f"{live['workers_last_minute']} workers")
+    _show(title, f"running, {live['elapsed_seconds'] / 60:.0f} min elapsed", live.get("runs_done"),
+          live.get("runs_total"), ", ".join(parts))
 
 
 def status(name):
-    """One line: not launched, waiting in the LSF queue, running (with progress), done, or stopped. A
+    """Not launched, waiting in the LSF queue, running (with a progress bar), done, or stopped. A
     zoo's name instead of a run's tells whether that zoo is built."""
     if not (run_dir(name) / "run.json").exists():
         live = _live_status(zoo_dir(name))
-        print(f"zoo {name}: {_progress(live) if live else 'built' if _zoo_complete(name) else 'not built'}")
+        if live:
+            _show_live(f"zoo {name}", live)
+        else:
+            _show(f"zoo {name}", "built" if _zoo_complete(name) else "not built")
         return
     live = _live_status(run_dir(name))
     if live is not None:
-        print(f"{name}: {_progress(live)}")
+        _show_live(name, live)
         return
     if not (run_dir(name) / "submissions.json").exists():
-        print(f"{name}: not launched yet")
+        _show(name, "not launched yet")
         return
     run = load_run(name)
     graphs = zoo_dir(run["zoo"]) / "graphs.parquet"
-    total = cells(run, pd.read_parquet(graphs))["n_runs"].sum() if graphs.exists() else None
+    total = int(cells(run, pd.read_parquet(graphs))["n_runs"].sum()) if graphs.exists() else None
     verification = run_dir(name) / "report" / "verification.json"
     state = _dispatcher_state(run_dir(name))
     results = run_dir(name) / "results.jsonl"
     # finalize writes verification.json last, so a report newer than the results covers all of them
     if verification.exists() and results.stat().st_mtime <= verification.stat().st_mtime and state not in ("PEND", "RUN"):
         overall = json.loads(verification.read_text())["overall"]
-        print(f"{name}: done, all {total:,} runs, verification {overall}; report in {verification.parent}")
+        _show(name, f"done, verification {overall}", total, total, f"report in {verification.parent}")
         return
     done = _runs_done(results)
-    progress = f"{done:,} of {total:,} runs" if total else "its zoo is not built yet"
+    unbuilt = () if total else ("its zoo is not built yet",)
     if state == "PEND":
-        print(f"{name}: waiting in the LSF queue for the dispatcher to start; {progress}")
+        _show(name, "waiting in the LSF queue for the dispatcher to start", done, total, *unbuilt)
     elif state in ("SSUSP", "USUSP", "PSUSP"):
-        print(f"{name}: the dispatcher is suspended by LSF ({state}); it goes on when LSF resumes it; {progress}")
+        _show(name, f"the dispatcher is suspended by LSF ({state}); it goes on when LSF resumes it", done, total, *unbuilt)
     elif state == "RUN":
-        print(f"{name}: {'writing the report' if done == total else 'the dispatcher is starting'}; {progress}")
+        _show(name, "writing the report" if done == total else "the dispatcher is starting", done, total, *unbuilt)
     elif done == total:
-        print(f"{name}: all {total:,} runs are in but there is no report: python -m moran_graphs.hpc finalize {name}")
+        _show(name, "all runs are in but there is no report", done, total,
+              f"python -m moran_graphs.hpc finalize {name}")
     else:
-        print(f"{name}: stopped with {progress}: python -m moran_graphs.hpc resume {name} --workers K")
+        _show(name, "stopped", done, total, *unbuilt, f"python -m moran_graphs.hpc resume {name} --workers K")
 
 
 def dispatcher(name, local=False, workers_alive=None, zoo_only=False):
