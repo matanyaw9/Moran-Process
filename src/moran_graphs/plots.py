@@ -307,7 +307,7 @@ def versus_random(results, directed):
     if results["r"].nunique() != 1:
         raise ValueError(f"versus_random needs exactly one r value, got {sorted(results['r'].unique())}")
     r = results["r"].iloc[0]
-    bd = results["update_rule"].iloc[0] == "Bd"
+    is_bd = results["update_rule"].iloc[0] == "Bd"
     kind = "directed" if directed else "undirected"
     graphs = results[(results["category"] != "Random") & (results["is_directed"] == directed)]
     matched = graphs[graphs["n_random_matches"] > 0]
@@ -336,12 +336,12 @@ def versus_random(results, directed):
             ax.plot(n, part[f"{y}_random_mean"], "o-", ms=4, color=COLORS["Random"], label="random, same N and E")
             ax.errorbar(n, part[y], yerr=_error(part, y), fmt="o-", ms=5, capsize=2, color=color, label=category,
                         zorder=3)
-            if formula and bd:
+            if formula and is_bd:
                 theory_line, = ax.plot(n, theory[y], color="red", lw=6, alpha=0.3, zorder=1,
                                        label=f"theory formula: {formula}")
                 if ax is ax_time:  # only the formula here, the other entries are in the probability panel's legend
                     ax.legend(handles=[theory_line], frameon=False, fontsize=9)
-        if bd:  # Moran's well-mixed formula, the baseline an amplifier beats and a suppressor misses
+        if is_bd:  # Moran's well-mixed formula, the baseline an amplifier beats and a suppressor misses
             well_mixed_prob, well_mixed_time = np.array([complete(size, r) for size in n]).T
             ax_prob.plot(n, well_mixed_prob, "--", color="0.2", lw=1, label="well-mixed")
             ax_time.plot(n, well_mixed_time, "--", color="0.2", lw=1, label="well-mixed")

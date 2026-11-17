@@ -619,13 +619,15 @@ mod tests {
         assert_close(fixation_prob(&csr(8, &cycle), 0, 3.0, (Rule::Db, false), 20_000), 1.0 / 8.0, 20_000);
     }
 
-    /// Exact fixation probability of one dB mutant (fitness r, start averaged over nodes), by
-    /// Gauss-Seidel on the absorption equations over all 2^n states. Small n only.
-    /// Parent j of dying node i is drawn with probability f_j W[j, i] / sum_k f_k W[k, i].
+    /// Exact fixation probability of one dB mutant with fitness r, averaged over its start node.
+    /// A state is a bitmask of mutant nodes; fixes[state] solves the absorption equations by
+    /// Gauss-Seidel over all 2^n states, so small n only. Parent j of dying node i is drawn with
+    /// probability f_j W[j, i] / sum_k f_k W[k, i].
     fn exact_db((p, i, w): &(Vec<i32>, Vec<i32>, Vec<f64>), r: f64) -> f64 {
         let n = p.len() - 1;
-        let full = (1usize << n) - 1;
-        let parents: Vec<Vec<(usize, f64)>> = (0..n)
+        let all_mutant = (1usize << n) - 1;
+        // in_neighbors[i]: (j, W[j, i]) for every edge j -> i of positive weight
+        let in_neighbors: Vec<Vec<(usize, f64)>> = (0..n)
             .map(|dead| {
                 (0..n)
                     .flat_map(|j| (p[j] as usize..p[j + 1] as usize).map(move |k| (j, k)))
@@ -634,25 +636,25 @@ mod tests {
                     .collect()
             })
             .collect();
-        let mut x = vec![0.0; full + 1];
-        x[full] = 1.0;
+        let mut fixes = vec![0.0; all_mutant + 1];
+        fixes[all_mutant] = 1.0;
         for _ in 0..5_000 {
-            for s in 1..full {
-                let is_mutant = |j: usize| s >> j & 1 == 1;
+            for state in 1..all_mutant {
+                let is_mutant = |j: usize| state >> j & 1 == 1;
                 let fitness = |j: usize| if is_mutant(j) { r } else { 1.0 };
-                let (mut stay, mut moved) = (0.0, 0.0);
-                for (dead, from) in parents.iter().enumerate() {
-                    let total: f64 = from.iter().map(|&(j, wj)| fitness(j) * wj).sum();
-                    for &(j, wj) in from {
-                        let prob = fitness(j) * wj / total / n as f64;
-                        let next = if is_mutant(j) { s | 1 << dead } else { s & !(1 << dead) };
-                        if next == s { stay += prob } else { moved += prob * x[next] }
+                let (mut p_stay, mut p_fix_after_move) = (0.0, 0.0);
+                for (dead, parents) in in_neighbors.iter().enumerate() {
+                    let total: f64 = parents.iter().map(|&(j, weight)| fitness(j) * weight).sum();
+                    for &(j, weight) in parents {
+                        let p_step = fitness(j) * weight / total / n as f64;
+                        let next = if is_mutant(j) { state | 1 << dead } else { state & !(1 << dead) };
+                        if next == state { p_stay += p_step } else { p_fix_after_move += p_step * fixes[next] }
                     }
                 }
-                x[s] = moved / (1.0 - stay);
+                fixes[state] = p_fix_after_move / (1.0 - p_stay);
             }
         }
-        (0..n).map(|j| x[1 << j]).sum::<f64>() / n as f64
+        (0..n).map(|j| fixes[1 << j]).sum::<f64>() / n as f64
     }
 
     // dB on the complete graph is a birth-death chain whose ratios telescope to
@@ -666,10 +668,10 @@ mod tests {
         assert_close(fixation_prob(&graph, 0, r, (Rule::Db, false), reps), want, reps);
     }
 
-    // On the broom (hub with 4 leaves, one leaf carrying a pendant node) the raw-weight
-    // convention used here gives fixation_prob 0.296 at r=2, row-normalized weights 0.317, a gap of
-    // ~5 tolerances at 200k runs. The plain star cannot tell them apart: every dying node's
-    // candidate parents there have equal out-degree.
+    // On the broom (hub with 4 leaves, one leaf carrying a pendant node) raw weights, used here,
+    // give fixation_prob 0.296 at r=2 and row-normalized weights 0.317. At 200k runs the
+    // tolerance is 4 SE = 0.004, so this test tells the two apart. The plain star cannot: there,
+    // every dying node's candidate parents have the same out-degree.
     #[test]
     fn db_matches_exact_on_broom_and_weighted_directed() {
         let broom = csr(6, &undirected(&[(0, 1), (0, 2), (0, 3), (0, 4), (1, 5)]));
