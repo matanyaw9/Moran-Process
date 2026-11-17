@@ -610,6 +610,81 @@ mod tests {
         assert_always(&graph, 1, EXTINCT);
     }
 
+    // Each node has a single in-neighbor, so under dB the parent is forced and fitness
+    // never matters. Reading in-neighbors as out-neighbors would also give this, but the
+    // directed star test above would then fail.
+    #[test]
+    fn db_directed_cycle_is_neutral() {
+        let cycle: Vec<_> = (0..8).map(|i| (i, (i + 1) % 8)).collect();
+        assert_close(fixation_prob(&csr(8, &cycle), 0, 3.0, (Rule::Db, false), 20_000), 1.0 / 8.0, 20_000);
+    }
+
+    /// Exact fixation probability of one dB mutant (fitness r, start averaged over nodes), by
+    /// Gauss-Seidel on the absorption equations over all 2^n states. Small n only.
+    /// Parent j of dying node i is drawn with probability f_j W[j, i] / sum_k f_k W[k, i].
+    fn exact_db((p, i, w): &(Vec<i32>, Vec<i32>, Vec<f64>), r: f64) -> f64 {
+        let n = p.len() - 1;
+        let full = (1usize << n) - 1;
+        let parents: Vec<Vec<(usize, f64)>> = (0..n)
+            .map(|dead| {
+                (0..n)
+                    .flat_map(|j| (p[j] as usize..p[j + 1] as usize).map(move |k| (j, k)))
+                    .filter(|&(_, k)| i[k] as usize == dead && w[k] > 0.0)
+                    .map(|(j, k)| (j, w[k]))
+                    .collect()
+            })
+            .collect();
+        let mut x = vec![0.0; full + 1];
+        x[full] = 1.0;
+        for _ in 0..5_000 {
+            for s in 1..full {
+                let is_mutant = |j: usize| s >> j & 1 == 1;
+                let fitness = |j: usize| if is_mutant(j) { r } else { 1.0 };
+                let (mut stay, mut moved) = (0.0, 0.0);
+                for (dead, from) in parents.iter().enumerate() {
+                    let total: f64 = from.iter().map(|&(j, wj)| fitness(j) * wj).sum();
+                    for &(j, wj) in from {
+                        let prob = fitness(j) * wj / total / n as f64;
+                        let next = if is_mutant(j) { s | 1 << dead } else { s & !(1 << dead) };
+                        if next == s { stay += prob } else { moved += prob * x[next] }
+                    }
+                }
+                x[s] = moved / (1.0 - stay);
+            }
+        }
+        (0..n).map(|j| x[1 << j]).sum::<f64>() / n as f64
+    }
+
+    // dB on the complete graph is a birth-death chain whose ratios telescope to
+    // rho = (N-1)/N * (1 - 1/r) / (1 - r^-(N-1)). Checks exact_db itself, then the engine.
+    #[test]
+    fn db_complete_graph_matches_formula() {
+        let (n, r, reps) = (8, 2.0_f64, 20_000);
+        let want = (n - 1) as f64 / n as f64 * (1.0 - 1.0 / r) / (1.0 - r.powi(1 - n as i32));
+        let graph = csr(n, &complete(n));
+        assert!((exact_db(&graph, r) - want).abs() < 1e-9);
+        assert_close(fixation_prob(&graph, 0, r, (Rule::Db, false), reps), want, reps);
+    }
+
+    // On the broom (hub with 4 leaves, one leaf carrying a pendant node) the raw-weight
+    // convention used here gives rho 0.296 at r=2, row-normalized weights 0.317, a gap of
+    // ~5 tolerances at 200k runs. The plain star cannot tell them apart: every dying node's
+    // candidate parents there have equal out-degree.
+    #[test]
+    fn db_matches_exact_on_broom_and_weighted_directed() {
+        let broom = csr(6, &undirected(&[(0, 1), (0, 2), (0, 3), (0, 4), (1, 5)]));
+        let mut weighted = csr(5, &(0..5).flat_map(|i| [(i, (i + 1) % 5), (i, (i + 2) % 5)]).collect::<Vec<_>>());
+        for k in 0..weighted.2.len() {
+            weighted.2[k] = 1.0 + (k % 3) as f64;
+        }
+        let reps = 200_000;
+        for (graph, r) in [(broom, 2.0), (weighted, 1.5)] {
+            let n = graph.0.len() - 1;
+            let mean = (0..n).map(|m| fixation_prob(&graph, m, r, (Rule::Db, false), reps / n)).sum::<f64>() / n as f64;
+            assert_close(mean, exact_db(&graph, r), reps);
+        }
+    }
+
     #[test]
     fn zero_fitness_mutant_never_wins() {
         let (p, i, w) = csr(10, &complete(10));
