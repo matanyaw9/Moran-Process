@@ -117,14 +117,17 @@ def print_run_report(name):
 
 
 def load(runs):
-    """results and histograms of every run, with a `run` column and the comparison with
-    matched random graphs (see _versus_random). Raises if a run has not been finalized."""
+    """results and histograms of every run, with `run` and `update_rule` columns and the comparison
+    with matched random graphs (see _versus_random). Raises if a run has not been finalized, or if
+    the runs mix update rules: their random graphs would pool into one reference."""
     results, hists = [], []
     for name in runs:
         report = load_report(name)
-        results.append(report["results"].assign(run=name))
+        results.append(report["results"].assign(run=name, update_rule=load_run(name)["update_rule"]))
         hists.append(report["histograms"].assign(run=name))
     results = pd.concat(results, ignore_index=True)
+    if results["update_rule"].nunique() > 1:
+        raise ValueError(f"runs mix update rules {sorted(results['update_rule'].unique())}: load each rule separately")
     repeated = results.groupby(["hash", "r"])["run"].nunique().gt(1).sum()
     if repeated:
         print(f"{repeated} (graph, r) cells appear in more than one run, each is drawn once per run")
@@ -299,10 +302,12 @@ def versus_random(results, directed):
     slower). Takes results from load(). A type is drawn only at sizes with a cloud and needs
     one graph per size; what is left out is printed. random_graph is undirected, so for a
     directed type the cloud matches N and E but not the edge directions. Where theory.py has
-    a formula for the type, it is drawn as a thick pale red line behind everything else."""
+    a formula for the type, it is drawn as a thick pale red line behind everything else. theory.py
+    and the well-mixed line are Bd formulas, so a dB run gets neither."""
     if results["r"].nunique() != 1:
         raise ValueError(f"versus_random needs exactly one r value, got {sorted(results['r'].unique())}")
     r = results["r"].iloc[0]
+    bd = results["update_rule"].iloc[0] == "Bd"
     kind = "directed" if directed else "undirected"
     graphs = results[(results["category"] != "Random") & (results["is_directed"] == directed)]
     matched = graphs[graphs["n_random_matches"] > 0]
@@ -331,15 +336,15 @@ def versus_random(results, directed):
             ax.plot(n, part[f"{y}_random_mean"], "o-", ms=4, color=COLORS["Random"], label="random, same N and E")
             ax.errorbar(n, part[y], yerr=_error(part, y), fmt="o-", ms=5, capsize=2, color=color, label=category,
                         zorder=3)
-            if formula:
+            if formula and bd:
                 theory_line, = ax.plot(n, theory[y], color="red", lw=6, alpha=0.3, zorder=1,
                                        label=f"theory formula: {formula}")
                 if ax is ax_time:  # only the formula here, the other entries are in the probability panel's legend
                     ax.legend(handles=[theory_line], frameon=False, fontsize=9)
-        # Moran's well-mixed formula, the baseline an amplifier beats and a suppressor misses
-        well_mixed_prob, well_mixed_time = np.array([complete(size, r) for size in n]).T
-        ax_prob.plot(n, well_mixed_prob, "--", color="0.2", lw=1, label="well-mixed")
-        ax_time.plot(n, well_mixed_time, "--", color="0.2", lw=1, label="well-mixed")
+        if bd:  # Moran's well-mixed formula, the baseline an amplifier beats and a suppressor misses
+            well_mixed_prob, well_mixed_time = np.array([complete(size, r) for size in n]).T
+            ax_prob.plot(n, well_mixed_prob, "--", color="0.2", lw=1, label="well-mixed")
+            ax_time.plot(n, well_mixed_time, "--", color="0.2", lw=1, label="well-mixed")
         for ax, y in ((ax_prob_ratio, "fixation_prob"), (ax_time_ratio, "mean_fixation_time")):
             # the graph over the cloud's 97.5% and 2.5% points: where the band excludes 1, it stands out
             ax.fill_between(n, part[y] / part[f"{y}_random_hi"], part[y] / part[f"{y}_random_lo"], color=color,
