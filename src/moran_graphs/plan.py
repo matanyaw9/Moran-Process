@@ -19,7 +19,7 @@ MAX_SEED_REDRAWS = 100
 NOT_FACTORIES = {"sample_random_graphs"}  # a classmethod, but it returns a list
 Z95 = 1.96
 HALF_WIDTH_TARGET = 0.02  # 95% relative CI half-width that stage two sizes n for
-UPDATE_RULES = ("Bd",)  # dB waits for the engine
+UPDATE_RULES = ("Bd", "dB")
 DATA_ROOT = Path(os.environ.get("MORAN_GRAPHS_DATA", "/home/labs/pilpel/matanyaw/moran-graphs-data"))
 
 
@@ -296,9 +296,11 @@ def compute_zoo_properties(name):
 def make_run(name, zoo, r_values, n, seed, update_rule="Bd", engine="rust", max_steps=10**10,
              description=""):
     if update_rule not in UPDATE_RULES:
-        raise ValueError(f"update_rule {update_rule!r} cannot run yet, available: {', '.join(UPDATE_RULES)}")
+        raise ValueError(f"unknown update_rule {update_rule!r}, available: {', '.join(UPDATE_RULES)}")
     if engine not in ENGINES:
         raise ValueError(f"unknown engine {engine!r}, available: {', '.join(ENGINES)}")
+    if update_rule == "dB" and engine != "rust":
+        raise ValueError("dB runs on the 'rust' engine only (null-step skipping and the Python engine are Bd only)")
     if not isinstance(seed, (int, np.integer)):
         raise TypeError("seed must be an int, every random draw needs a recorded seed")
     r_values = [float(r) for r in r_values]
