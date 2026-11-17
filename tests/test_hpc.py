@@ -64,13 +64,13 @@ def test_local_workers_resume_and_reports(tmp_path, monkeypatch, capsys):
     assert abs(complete.fixation_prob - expected) < 4 * se
     capsys.readouterr()
     hpc.status(name)
-    assert capsys.readouterr().out.startswith(f"{name}: done, all ")
+    assert capsys.readouterr().out.startswith(f"{name}   done, verification ")
 
     results_path = plan.run_dir(name) / "results.jsonl"
     lines = results_path.read_text().splitlines()
     results_path.write_text("\n".join(lines[: len(lines) // 2]) + "\n" + lines[-1][:10])  # and half a line
     hpc.status(name)
-    assert f"{name}: stopped with " in capsys.readouterr().out
+    assert f"{name}   stopped\n" in capsys.readouterr().out
     resumed = hpc.resume(name, workers=3, local=True)
     pd.testing.assert_frame_equal(first["results"], resumed["results"])
     pd.testing.assert_frame_equal(first["nodes"], resumed["nodes"])
