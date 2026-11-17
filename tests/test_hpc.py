@@ -152,3 +152,11 @@ def test_wrong_dispatcher_token_is_forbidden(tmp_path, monkeypatch):
     assert process.wait() == 0
     thread.join(timeout=30)
     assert not thread.is_alive()
+
+
+def test_a_failing_task_stops_the_dispatcher_with_its_error(tmp_path, monkeypatch):
+    use_tmp_data(tmp_path, monkeypatch)
+    # passes recipe(), but no connected graph has 30 nodes and 20 edges: every attempt raises in a worker
+    plan.save_zoo(plan.make_zoo("broken", [plan.recipe(PopulationGraph.random_graph, n_nodes=30, n_edges=20)], seed=1))
+    with pytest.raises(RuntimeError, match="graph task .* failed on worker"):
+        hpc.submit_zoo("broken", workers=2, local=True)

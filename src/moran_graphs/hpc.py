@@ -23,6 +23,7 @@ import socket
 import subprocess
 import sys
 import time
+import traceback
 from collections import defaultdict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -35,8 +36,8 @@ import scipy.sparse as sp
 from moran_graphs.PopulationGraph import graph_size
 from moran_graphs.engine import CENSORED, ENGINES, EXTINCT, FIXED, HIST_BINS, summarize_block
 from moran_graphs.plan import (attempt_seeds, block_inputs, build_candidate, cells, graph_properties, load_run,
-                               load_zoo, read_graph, run_dir, select_graphs, write_zoo_graphs, write_zoo_properties,
-                               zoo_dir)
+                               load_zoo, read_graph, run_dir, select_graphs, write_atomic, write_zoo_graphs,
+                               write_zoo_properties, zoo_dir)
 
 BLOCK_SECONDS = 60  # target block length: bounds the run's tail and the work lost when a worker dies
 MIN_DEADLINE = 600  # an unanswered block goes out again after this, or after 10x its expected time
@@ -48,25 +49,15 @@ JOB_MEMORY_MB = 8000  # the dispatcher: it writes the zoo's files and the report
 
 
 def _write_json(path, value):
-    """Write then rename, so a reader never sees half a file."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.parent / f".{path.name}.tmp"
-    tmp.write_text(json.dumps(value, indent=2) + "\n")
-    os.replace(tmp, path)
+    write_atomic(path, lambda tmp: tmp.write_text(json.dumps(value, indent=2) + "\n"))
 
 
 def _write_parquet(df, path):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.parent / f".{path.name}.tmp"
-    df.to_parquet(tmp, index=False)
-    os.replace(tmp, path)
+    write_atomic(path, lambda tmp: df.to_parquet(tmp, index=False))
 
 
 def _log(message):
     print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {message}", flush=True)
-
-
-# --- LSF ---------------------------------------------------------------------------------------------
 
 
 def _bsub(directory, job_name, args, queue, memory_mb, array=None, wait=None):
@@ -114,9 +105,6 @@ def _kill_workers(directory):
             subprocess.run(["bkill", submission["workers"]], capture_output=True)
 
 
-# --- commands ----------------------------------------------------------------------------------------
-
-
 def _job_dir(name, zoo_only):
     """Where a dispatcher keeps its address, submissions and logs: its run's folder, or its zoo's when
     it only builds the zoo."""
@@ -157,6 +145,7 @@ def submit_run(name, workers, local=False, queue="gsla-cpu", memory_mb=WORKER_ME
     out the blocks, then writes the report. Local runs return the report."""
     if (run_dir(name) / "results.jsonl").exists():
         raise FileExistsError(f"{name} has results already: use resume")
+    _refuse_second_dispatcher(name)
     zoo = load_run(name)["zoo"]
     if not _zoo_complete(zoo):
         _claim_zoo(zoo, name)
@@ -166,9 +155,16 @@ def submit_run(name, workers, local=False, queue="gsla-cpu", memory_mb=WORKER_ME
 def resume(name, workers, local=False, queue="gsla-cpu", memory_mb=WORKER_MEMORY_MB):
     """Continues a run whose dispatcher stopped: a new one finishes the zoo if needed and hands out
     every run results.jsonl lacks."""
-    if _live_status(run_dir(name)) is not None:
-        raise RuntimeError(f"the dispatcher of {name} is still answering")
+    _refuse_second_dispatcher(name)
     return _launch(name, workers, local, queue, memory_mb)
+
+
+def _refuse_second_dispatcher(name):
+    """Two dispatchers of one run would hand out the same runs into one results.jsonl. A dispatcher
+    that does not answer may still be pending, suspended or busy, so LSF has the last word."""
+    state = _dispatcher_state(name)
+    if _live_status(run_dir(name)) is not None or state not in (None, "DONE", "EXIT"):
+        raise RuntimeError(f"{name} has a dispatcher ({state or 'answering'}): wait for it, or bkill it first")
 
 
 def _launch(name, workers, local, queue, memory_mb, zoo_only=False):
@@ -264,6 +260,8 @@ def status(name):
         print(f"{name}: done, all {total:,} runs, verification {overall}; report in {verification.parent}")
     elif state == "PEND":
         print(f"{name}: waiting in the LSF queue for the dispatcher to start; {progress}")
+    elif state in ("SSUSP", "USUSP", "PSUSP"):
+        print(f"{name}: the dispatcher is suspended by LSF ({state}); it goes on when LSF resumes it; {progress}")
     elif state == "RUN":
         print(f"{name}: {'writing the report' if done == total else 'the dispatcher is starting'}; {progress}")
     elif done == total:
@@ -272,16 +270,18 @@ def status(name):
         print(f"{name}: stopped with {progress}: python -m moran_graphs.hpc resume {name} --workers K")
 
 
-# --- dispatcher --------------------------------------------------------------------------------------
-
-
 def dispatcher(name, local=False, workers_alive=None, zoo_only=False):
     """Serves a run (or, zoo_only, the building of a zoo) until everything is done, then writes the
     run's report and returns True. Returns False, leaving the rest to `resume`, once no worker is left:
     `workers_alive()` turns False (local), or nothing is out and no worker asked for IDLE_LIMIT
-    seconds. An error while building the zoo stops it with that error."""
+    seconds. An error, in the dispatcher or in a worker's task, stops it with that error."""
     directory = _job_dir(name, zoo_only)
-    state = _Dispatcher(name, zoo_only)
+    try:
+        state = _Dispatcher(name, zoo_only)
+    except Exception:
+        if not local:
+            _kill_workers(directory)  # they would wait 10 minutes for an address that never comes
+        raise
     server = HTTPServer(("127.0.0.1" if local else "0.0.0.0", 0), _Handler)
     server.state, server.token = state, secrets.token_hex(16)
     server.timeout = 1  # handle_request returns at least every second, so the loop below keeps checking
@@ -295,6 +295,10 @@ def dispatcher(name, local=False, workers_alive=None, zoo_only=False):
             server.handle_request()
             state.expire()
             state.advance()
+            if state.error:
+                raise RuntimeError(state.error)
+            if state.complete():
+                break
             idle = not state.in_flight and time.time() - state.last_request > IDLE_LIMIT
             if idle or (workers_alive is not None and not workers_alive()):
                 _log(f"no workers left, {name} is incomplete: {json.dumps(state.status())}; continue with resume")
@@ -354,25 +358,32 @@ class _Dispatcher:
         self.run = None if zoo_only else load_run(name)
         self.zoo = load_zoo(name if zoo_only else self.run["zoo"])
         self.zoo_path = zoo_dir(self.zoo["name"])
+        # every task
         self.in_flight = {}  # task id -> {"task", "worker", "deadline"}, and "cell" for a block
         self.next_id = 0
-        self.zoo_tasks = []  # handed out from the end: the largest graphs first
-        self.graphs_left = self.properties_left = 0  # zoo tasks not answered yet
-        self.cells = None
-        self.todo = {}
         self.worker_cell = {}
         self.waiting = set()
         self.last_seen = {}
         self.started = self.last_request = time.time()
+        self.error = None  # a task's traceback, sent back by its worker: it stops the dispatcher
+        # building the zoo: graph attempts, then properties
         self.zoo_complete = _zoo_complete(self.zoo["name"])
+        self.building_graphs = not (self.zoo_path / "graphs.parquet").exists()
+        self.zoo_tasks = []  # handed out from the end: the largest graphs first
+        self.graphs_left = self.properties_left = 0  # zoo tasks not answered yet
+        recipes = range(len(self.zoo["recipes"]))
+        self.seeds = [attempt_seeds(self.zoo, recipe_idx) for recipe_idx in recipes] if self.building_graphs else []
+        self.asked = [0 for _ in recipes]
+        self.candidates = [{} for _ in recipes]  # recipe -> {attempt: what the zoo's table needs}
+        self.property_rows = {}  # graph_idx -> {"hash", <property>: value}
+        # the run, once the graphs exist
+        self.cells = self.cell_rows = self.block_settings = self.results = None
+        self.todo = {}
+        self.runs_done = self.seconds = self.last_size = None
+        self.unstarted = []
         if not self.zoo_complete:
             _claim_zoo(self.zoo["name"], f"zoo {name}" if zoo_only else name)
-        self.building_graphs = not (self.zoo_path / "graphs.parquet").exists()
         if self.building_graphs:
-            recipes = range(len(self.zoo["recipes"]))
-            self.seeds = [attempt_seeds(self.zoo, recipe_idx) for recipe_idx in recipes]
-            self.asked = [0 for _ in recipes]
-            self.candidates = [{} for _ in recipes]  # recipe -> {attempt: what the zoo's table needs}
             for recipe_idx in recipes:
                 self._add_attempts(recipe_idx)
         else:
@@ -380,8 +391,8 @@ class _Dispatcher:
 
     def _add_attempts(self, recipe_idx):
         """Graph tasks for the attempts of a recipe that have none yet."""
-        s = self.zoo["recipes"][recipe_idx]
-        n_nodes = graph_size(s["factory"], **s["kwargs"])[0]
+        line = self.zoo["recipes"][recipe_idx]
+        n_nodes = graph_size(line["factory"], **line["kwargs"])[0]
         new = [{"kind": "graph", "zoo": self.zoo["name"], "recipe_idx": recipe_idx, "attempt": attempt,
                 "seed": seed, "n_nodes": n_nodes}
                for attempt, seed in enumerate(self.seeds[recipe_idx]) if attempt >= self.asked[recipe_idx]]
@@ -422,6 +433,7 @@ class _Dispatcher:
         write_zoo_graphs(self.zoo["name"], records)
         shutil.rmtree(self.zoo_path / "candidates")
         self.building_graphs = False
+        self.waiting.clear()  # all waited during the build; from now on only RESERVE_WORKERS do
         _log(f"zoo {self.zoo['name']}: {len(records)} graphs kept of {sum(map(len, self.candidates))} built")
 
     def _graphs_ready(self):
@@ -432,12 +444,11 @@ class _Dispatcher:
             self.zoo_tasks = [{"kind": "properties", "zoo": self.zoo["name"], "graph_idx": int(row.graph_idx),
                                "hash": row.hash} for row in graphs.sort_values("n_nodes", kind="stable").itertuples()]
             self.properties_left = len(graphs)
-            self.property_rows = {}  # graph_idx -> {"hash", <property>: value}
         if self.run is None:
             return
         self.cells = cells(self.run, graphs)
         self.cell_rows = self.cells.to_dict("records")
-        self.engine = {key: self.run[key] for key in ("update_rule", "engine", "max_steps")}
+        self.block_settings = {key: self.run[key] for key in ("update_rule", "engine", "max_steps")}
         self.results = run_dir(self.run["name"]) / "results.jsonl"
         self.todo = {cell: [[0, int(row["n_runs"])]] for cell, row in enumerate(self.cell_rows)}
         self.runs_done = np.zeros(len(self.cells), dtype=np.int64)
@@ -486,12 +497,14 @@ class _Dispatcher:
         if message.get("result"):
             self._accept(message["result"], worker, message.get("host", ""))
         self.expire()
-        self.advance()  # so the worker that brings the last graph attempt gets the next round, if any
-        task = self._next_task(worker)
+        # so the worker that brings the last graph attempt gets the next round at once. socketserver
+        # swallows errors raised here, but the main loop calls advance() too and raises them there.
+        self.advance()
+        task = None if self.error else self._next_task(worker)
         if task is not None:
             self.waiting.discard(worker)
             return {"task": task}
-        if self.building_graphs or (self.in_flight and (worker in self.waiting or len(self.waiting) < RESERVE_WORKERS)):
+        if not self.error and (self.building_graphs or self.in_flight and (worker in self.waiting or len(self.waiting) < RESERVE_WORKERS)):
             self.waiting.add(worker)
             return {"wait": WAIT_SECONDS}
         self.waiting.discard(worker)
@@ -504,7 +517,9 @@ class _Dispatcher:
         if out is None:
             return
         task = out["task"]
-        if task["kind"] == "graph":
+        if "error" in result:
+            self.error = f"{task['kind']} task {task['id']} failed on worker {worker} ({host}):\n{result['error']}"
+        elif task["kind"] == "graph":
             self.candidates[task["recipe_idx"]][task["attempt"]] = result["candidate"]
             self.graphs_left -= 1
         elif task["kind"] == "properties":
@@ -582,7 +597,7 @@ class _Dispatcher:
         row = self.cell_rows[cell]
         block = {"id": self.next_id, "kind": "block", "zoo": self.zoo["name"], "graph_idx": int(row["graph_idx"]),
                  "n_nodes": int(row["n_nodes"]), "r": float(row["r"]), "cell_seed": int(row["seed"]),
-                 "start": start, "stop": stop, **self.engine}
+                 "start": start, "stop": stop, **self.block_settings}
         self.in_flight[self.next_id] = {"task": block, "cell": cell, "worker": worker,
                                         "deadline": time.time() + max(MIN_DEADLINE, 10 * expected)}
         self.next_id += 1
@@ -608,9 +623,6 @@ def _read_results(path):
     text = path.read_text() if path.exists() else ""
     complete = text[:text.rfind("\n") + 1]
     return [json.loads(line) for line in complete.splitlines()], len(complete) < len(text)
-
-
-# --- worker ------------------------------------------------------------------------------------------
 
 
 def _address(directory, wait=0):
@@ -658,14 +670,17 @@ def worker(name, zoo_only=False):
             time.sleep(answer["wait"])
             continue
         task = answer["task"]
-        if task["kind"] == "graph":
-            result = {"candidate": _build_candidate(task)}
-        elif task["kind"] == "properties":
-            result = {"properties": graph_properties(task["zoo"], task["graph_idx"])}
-        else:
-            if task["graph_idx"] != graph_idx:  # a worker gets its cell's blocks in a row: keep the graph
-                graph_idx, W = task["graph_idx"], read_graph(task["zoo"], task["graph_idx"])
-            result = run_block(W, task)
+        try:
+            if task["kind"] == "graph":
+                result = {"candidate": _build_candidate(task)}
+            elif task["kind"] == "properties":
+                result = {"properties": graph_properties(task["zoo"], task["graph_idx"])}
+            else:
+                if task["graph_idx"] != graph_idx:  # a worker gets its cell's blocks in a row: keep the graph
+                    graph_idx, W = task["graph_idx"], read_graph(task["zoo"], task["graph_idx"])
+                result = run_block(W, task)
+        except Exception:  # send it back: the dispatcher stops with it, instead of the task killing worker after worker
+            result = {"error": traceback.format_exc()}
         result["task_id"] = task["id"]
 
 
@@ -688,7 +703,7 @@ def _build_candidate(task):
 
 def run_block(W, block):
     """Simulates one block: one engine call per start node (runs sorted by start node), then the
-    block's exact totals (engine.summarize_block) and the seconds the engine took."""
+    block's exact totals (engine.summarize_block) and the seconds all that took."""
     seeds, start_nodes = block_inputs(block["cell_seed"], block["n_nodes"], block["start"], block["stop"])
     order = np.argsort(start_nodes, kind="stable")
     nodes, first = np.unique(start_nodes[order], return_index=True)
@@ -699,13 +714,9 @@ def run_block(W, block):
         initial = np.zeros(block["n_nodes"], dtype=bool)
         initial[node] = True
         parts.append(engine(W, initial, block["r"], node_seeds, block["update_rule"], block["max_steps"]))
-    seconds = time.time() - started
     runs = {key: np.concatenate([part[key] for part in parts]) for key in ("outcome", "steps", "n_changes")}
-    return {**summarize_block(start_nodes[order], runs["outcome"], runs["steps"], runs["n_changes"]),
-            "seconds": seconds}
-
-
-# --- report ------------------------------------------------------------------------------------------
+    summary = summarize_block(start_nodes[order], runs["outcome"], runs["steps"], runs["n_changes"])
+    return {**summary, "seconds": time.time() - started}
 
 
 def _mean_sd(count, total, squares):
@@ -730,16 +741,9 @@ def _check(ok, name, good, bad, level="FAIL"):
     return {"status": "OK" if ok else level, "check": name, "message": good if ok else bad}
 
 
-def finalize(name):
-    """Writes a run's report from results.jsonl alone: totals summed exactly per (cell, start node,
-    outcome), then means, SDs and checks. Properties join if the zoo has them by now. Returns 1 if a
-    check FAILed."""
-    run = load_run(name)
-    graphs = pd.read_parquet(zoo_dir(run["zoo"]) / "graphs.parquet")
-    table = cells(run, graphs)
-    graph_idx, r_value = table["graph_idx"].to_numpy(), table["r"].to_numpy()
-    blocks, partial = _read_results(run_dir(name) / "results.jsonl")
-
+def _sum_blocks(blocks):
+    """The exact totals of a run's blocks: per (cell, start node, outcome) the counts and sums, per
+    (cell, outcome) the steps histogram and the extremes, and per cell the ranges of its blocks."""
     totals = defaultdict(lambda: [0] * 5)  # (cell, node, outcome): count, steps, steps^2, changes, changes^2
     hists = defaultdict(lambda: [0] * HIST_BINS)  # (cell, outcome)
     extremes = {}  # (cell, outcome): [min steps, max steps]
@@ -756,6 +760,19 @@ def finalize(name):
         for outcome, low, high in block["extremes"]:
             known = extremes.get((cell, outcome), [low, high])
             extremes[cell, outcome] = [min(known[0], low), max(known[1], high)]
+    return totals, hists, extremes, ranges
+
+
+def finalize(name):
+    """Writes a run's report from results.jsonl alone: totals summed exactly per (cell, start node,
+    outcome), then means, SDs and checks. Properties join if the zoo has them by now. Returns 1 if a
+    check FAILed."""
+    run = load_run(name)
+    graphs = pd.read_parquet(zoo_dir(run["zoo"]) / "graphs.parquet")
+    table = cells(run, graphs)
+    graph_idx, r_value = table["graph_idx"].to_numpy(), table["r"].to_numpy()
+    blocks, partial = _read_results(run_dir(name) / "results.jsonl")
+    totals, hists, extremes, ranges = _sum_blocks(blocks)
     by_cell = defaultdict(lambda: [0] * 5)  # (cell, outcome), summed over start nodes
     by_node = defaultdict(dict)  # (cell, node): {outcome: totals}
     for (cell, node, outcome), total in totals.items():
@@ -820,7 +837,7 @@ def finalize(name):
     bad = []
     for cell in range(len(table)):
         spans = sorted(ranges[cell])
-        tiled = bool(spans) and [s for s, _ in spans] == [0] + [e for _, e in spans[:-1]] and spans[-1][1] == n_runs[cell]
+        tiled = bool(spans) and [start for start, _ in spans] == [0] + [e for _, e in spans[:-1]] and spans[-1][1] == n_runs[cell]
         if not tiled or sum(by_cell[cell, code][0] for code in (FIXED, EXTINCT, CENSORED)) != n_runs[cell]:
             bad.append(cell)
     n_censored = sum(by_cell[cell, CENSORED][0] for cell in range(len(table)))
@@ -880,22 +897,22 @@ def main():
         p = commands.add_parser(command)
         p.add_argument("name")
         p.add_argument("--zoo", action="store_true", help="the name is a zoo to build, not a run")
-    a = parser.parse_args()
-    if a.command == "zoo":
-        submit_zoo(a.name, a.workers, a.local, a.queue, a.memory_mb)
-    elif a.command == "run":
-        submit_run(a.name, a.workers, a.local, a.queue, a.memory_mb)
-    elif a.command == "resume":
-        resume(a.name, a.workers, a.local, a.queue, a.memory_mb)
-    elif a.command == "status":
-        status(a.name)
-    elif a.command == "finalize":
-        sys.exit(finalize(a.name))
-    elif a.command == "dispatcher":
-        sys.exit(0 if dispatcher(a.name, zoo_only=a.zoo) else 1)
-    elif a.command == "worker":
+    args = parser.parse_args()
+    if args.command == "zoo":
+        submit_zoo(args.name, args.workers, args.local, args.queue, args.memory_mb)
+    elif args.command == "run":
+        submit_run(args.name, args.workers, args.local, args.queue, args.memory_mb)
+    elif args.command == "resume":
+        resume(args.name, args.workers, args.local, args.queue, args.memory_mb)
+    elif args.command == "status":
+        status(args.name)
+    elif args.command == "finalize":
+        sys.exit(finalize(args.name))
+    elif args.command == "dispatcher":
+        sys.exit(0 if dispatcher(args.name, zoo_only=args.zoo) else 1)
+    elif args.command == "worker":
         try:
-            sys.exit(worker(a.name, a.zoo))
+            sys.exit(worker(args.name, args.zoo))
         except KeyboardInterrupt:  # the bkill of the array once the dispatcher is done: no traceback
             sys.exit(130)
 

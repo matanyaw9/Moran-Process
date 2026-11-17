@@ -76,3 +76,12 @@ def test_run_is_frozen(tmp_path, monkeypatch):
     plan.save_run(run)
     with pytest.raises(FileExistsError):
         plan.save_run(run)
+
+
+def test_make_run_refuses_what_cannot_run():
+    with pytest.raises(ValueError, match="update_rule"):
+        plan.make_run("x", "zoo", [1.1], 10, seed=1, update_rule="dB")
+    with pytest.raises(ValueError, match="repeated r"):
+        plan.make_run("x", "zoo", [1.1, 1.1], 10, seed=1)
+    with pytest.raises(ValueError, match="max_steps"):
+        plan.make_run("x", "zoo", [1.1], 10, seed=1, max_steps=0)

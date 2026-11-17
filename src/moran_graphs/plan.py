@@ -16,9 +16,10 @@ from moran_graphs.engine import ENGINES
 from moran_graphs.properties import graph_from_W, properties, wl_hash
 
 MAX_SEED_REDRAWS = 100
-NOT_FACTORIES = {"sample_random_graphs"}
+NOT_FACTORIES = {"sample_random_graphs"}  # a classmethod, but it returns a list
 Z95 = 1.96
-HALF_WIDTH_TARGET = 0.02
+HALF_WIDTH_TARGET = 0.02  # 95% relative CI half-width that stage two sizes n for
+UPDATE_RULES = ("Bd",)  # dB waits for the engine
 DATA_ROOT = Path(os.environ.get("MORAN_GRAPHS_DATA", "/home/labs/pilpel/matanyaw/moran-graphs-data"))
 
 
@@ -67,24 +68,28 @@ def recipe(factory, count=1, up_to=False, random_matches=0, **kwargs):
 
 
 def _random_match_specs(recipes):
+    """One up_to random_graph recipe per (N, E) that recipes with random_matches ask for. Recipes of
+    the same size share one cloud of the largest random_matches, and random_graph recipes already in
+    the zoo count toward it. They come after the given recipes, so they never change those graphs'
+    seeds."""
     cloud = {}
-    for s in recipes:
-        if s["random_matches"]:
-            if s["kwargs"].get("directed"):
-                raise ValueError(f"{s['factory']}({s['kwargs']}) is directed, random_graph has no directed match")
-            size = graph_size(s["factory"], **s["kwargs"])
-            cloud[size] = max(cloud.get(size, 0), s["random_matches"])
-    for s in recipes:
-        size = (s["kwargs"].get("n_nodes"), s["kwargs"].get("n_edges"))
-        if s["factory"] == "random_graph" and size in cloud:
-            cloud[size] -= s["count"]
+    for line in recipes:
+        if line["random_matches"]:
+            if line["kwargs"].get("directed"):
+                raise ValueError(f"{line['factory']}({line['kwargs']}) is directed, random_graph has no directed match")
+            size = graph_size(line["factory"], **line["kwargs"])
+            cloud[size] = max(cloud.get(size, 0), line["random_matches"])
+    for line in recipes:
+        size = (line["kwargs"].get("n_nodes"), line["kwargs"].get("n_edges"))
+        if line["factory"] == "random_graph" and size in cloud:
+            cloud[size] -= line["count"]
     return [recipe("random_graph", count=count, up_to=True, n_nodes=n, n_edges=e)
             for (n, e), count in cloud.items() if count > 0]
 
 
 def make_zoo(name, recipes, seed, description=""):
     recipes = list(recipes)
-    if not recipes or not all(isinstance(s, dict) and "factory" in s for s in recipes):
+    if not recipes or not all(isinstance(line, dict) and "factory" in line for line in recipes):
         raise TypeError("recipes must be a non-empty list of recipe(...) dicts")
     if not isinstance(seed, (int, np.integer)):
         raise TypeError("seed must be an int, every random draw needs a recorded seed")
@@ -92,25 +97,37 @@ def make_zoo(name, recipes, seed, description=""):
             "recipes": recipes + _random_match_specs(recipes)}
 
 
-def save_zoo(zoo):
-    path = zoo_dir(zoo["name"]) / "zoo.json"
+def write_atomic(path, write):
+    """Writes path through write(tmp), then renames tmp to path, so a reader never sees half a file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.tmp"
+    write(tmp)
+    os.replace(tmp, path)
+
+
+def _save_frozen(path, value):
+    """Writes a zoo.json or run.json, refusing to overwrite: a change needs a new name."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("x") as file:
-        json.dump(zoo, file, indent=2)
+        json.dump(value, file, indent=2)
         file.write("\n")
     return path
 
 
+def save_zoo(zoo):
+    return _save_frozen(zoo_dir(zoo["name"]) / "zoo.json", zoo)
+
+
 def load_zoo(name):
     zoo = json.loads((zoo_dir(name) / "zoo.json").read_text())
-    for s in zoo["recipes"]:
-        _factory(s["factory"])
+    for line in zoo["recipes"]:
+        _factory(line["factory"])
     return zoo
 
 
-def _draws_seeds(s):
+def _draws_seeds(line):
     """A recipe whose graphs get drawn seeds: its factory takes one and the recipe fixes none."""
-    return _seedable(_factory(s["factory"])) and "seed" not in s["kwargs"]
+    return _seedable(_factory(line["factory"])) and "seed" not in line["kwargs"]
 
 
 def attempt_seeds(zoo, recipe_idx, n_attempts=None):
@@ -119,20 +136,20 @@ def attempt_seeds(zoo, recipe_idx, n_attempts=None):
     own stream, SeedSequence(zoo seed).spawn(n_recipes)[recipe_idx], whether earlier attempts were
     kept or not, so attempts can be built in any order, on any worker. Appending a recipe never
     changes earlier graphs."""
-    s = zoo["recipes"][recipe_idx]
-    if not _draws_seeds(s):
+    line = zoo["recipes"][recipe_idx]
+    if not _draws_seeds(line):
         return [None]
     rng = np.random.default_rng(np.random.SeedSequence(zoo["seed"]).spawn(len(zoo["recipes"]))[recipe_idx])
     # one draw per call: a single call for n numbers would give other seeds than the zoos built so far
-    return [int(rng.integers(2**32)) for _ in range(n_attempts or s["count"])]
+    return [int(rng.integers(2**32)) for _ in range(n_attempts or line["count"])]
 
 
 def build_candidate(zoo, recipe_idx, seed):
     """One attempt of a recipe, as a zoo stores it: W, node positions, hash, name, category, the
     kwargs it was built with (seed included) and its edge count."""
-    s = zoo["recipes"][recipe_idx]
-    kwargs = dict(s["kwargs"]) if seed is None else {**s["kwargs"], "seed": seed}
-    graph = _factory(s["factory"])(**kwargs)
+    line = zoo["recipes"][recipe_idx]
+    kwargs = dict(line["kwargs"]) if seed is None else {**line["kwargs"], "seed": seed}
+    graph = _factory(line["factory"])(**kwargs)
     W = graph.csr()
     return {"W": W, "positions": _positions(graph.graph), "hash": wl_hash(W), "name": graph.name,
             "category": graph.category, "kwargs": kwargs, "n_edges": graph.graph.number_of_edges()}
@@ -149,32 +166,32 @@ def select_graphs(zoo, candidates):
     Returns (kept, None), kept = [(recipe_idx, attempt, name)] in zoo order, or (None, (recipe_idx,
     n_attempts)) when a recipe runs out of attempts: every later recipe depends on what it keeps."""
     kept, seen, series_index = [], set(), Counter()
-    for recipe_idx, s in enumerate(zoo["recipes"]):
-        attempts, attempt, seedable = candidates[recipe_idx], 0, _draws_seeds(s)
-        for n_drawn in range(s["count"]):
+    for recipe_idx, line in enumerate(zoo["recipes"]):
+        attempts, attempt, seedable = candidates[recipe_idx], 0, _draws_seeds(line)
+        for n_drawn in range(line["count"]):
             for _ in range(MAX_SEED_REDRAWS if seedable else 1):
                 if attempt == len(attempts):
                     # the draws still to make, plus as many again as have collided so far
-                    return None, (recipe_idx, attempt + (s["count"] - n_drawn) + (attempt - n_drawn))
+                    return None, (recipe_idx, attempt + (line["count"] - n_drawn) + (attempt - n_drawn))
                 graph_hash, name = attempts[attempt]
                 attempt += 1
                 if graph_hash not in seen:
                     seen.add(graph_hash)
-                    if s["count"] > 1:
+                    if line["count"] > 1:
                         base, name = name, f"{name}_i{series_index[name]}"
                         series_index[base] += 1
                     kept.append((recipe_idx, attempt - 1, name))
                     break
             else:
-                if s["up_to"]:
-                    print(f"recipe[{recipe_idx}] {name}: drew {n_drawn} of {s['count']}, "
+                if line["up_to"]:
+                    print(f"recipe[{recipe_idx}] {name}: drew {n_drawn} of {line['count']}, "
                           f"no new graph of this size after {MAX_SEED_REDRAWS} redraws", flush=True)
                     break
                 if seedable:
-                    raise ValueError(f"recipe[{recipe_idx}] {s['factory']}({s['kwargs']}): "
-                                     f"only {n_drawn} of {s['count']} distinct graphs after "
+                    raise ValueError(f"recipe[{recipe_idx}] {line['factory']}({line['kwargs']}): "
+                                     f"only {n_drawn} of {line['count']} distinct graphs after "
                                      f"{MAX_SEED_REDRAWS} redraws, lower count")
-                print(f"recipe[{recipe_idx}] {s['factory']}: duplicate graph dropped", flush=True)
+                print(f"recipe[{recipe_idx}] {line['factory']}: duplicate graph dropped", flush=True)
     return kept, None
 
 
@@ -230,9 +247,7 @@ def write_zoo_graphs(name, records):
         "indptr_start": np.cumsum(n_nodes + 1) - (n_nodes + 1),
         "entry_start": np.cumsum(n_entries) - n_entries,
     })
-    tmp = zoo_dir(name) / ".graphs.parquet.tmp"
-    graphs.to_parquet(tmp, index=False)
-    os.replace(tmp, zoo_dir(name) / "graphs.parquet")
+    write_atomic(zoo_dir(name) / "graphs.parquet", lambda tmp: graphs.to_parquet(tmp, index=False))
 
 
 @lru_cache(maxsize=None)
@@ -269,9 +284,7 @@ def graph_properties(name, graph_idx):
 def write_zoo_properties(name, rows):
     """Writes properties.parquet from one row per graph ({"hash", <property>: value}), in graph order.
     Written after graphs.parquet: a zoo with properties is complete."""
-    tmp = zoo_dir(name) / ".properties.parquet.tmp"
-    pd.DataFrame(rows).to_parquet(tmp, index=False)
-    os.replace(tmp, zoo_dir(name) / "properties.parquet")
+    write_atomic(zoo_dir(name) / "properties.parquet", lambda tmp: pd.DataFrame(rows).to_parquet(tmp, index=False))
 
 
 def compute_zoo_properties(name):
@@ -282,6 +295,8 @@ def compute_zoo_properties(name):
 
 def make_run(name, zoo, r_values, n, seed, update_rule="Bd", engine="rust", max_steps=10**10,
              description=""):
+    if update_rule not in UPDATE_RULES:
+        raise ValueError(f"update_rule {update_rule!r} cannot run yet, available: {', '.join(UPDATE_RULES)}")
     if engine not in ENGINES:
         raise ValueError(f"unknown engine {engine!r}, available: {', '.join(ENGINES)}")
     if not isinstance(seed, (int, np.integer)):
@@ -289,6 +304,10 @@ def make_run(name, zoo, r_values, n, seed, update_rule="Bd", engine="rust", max_
     r_values = [float(r) for r in r_values]
     if not r_values or min(r_values) <= 0:
         raise ValueError("r_values must be non-empty and positive")
+    if len(set(r_values)) < len(r_values):
+        raise ValueError("repeated r values would be the same cells with the same seeds, not repeats")
+    if not 1 <= max_steps < 2**64:
+        raise ValueError("max_steps must be in [1, 2**64)")
     if isinstance(n, (int, np.integer)):
         if not 1 <= n < 2**32:
             raise ValueError("n must be in [1, 2**32)")
@@ -303,12 +322,7 @@ def make_run(name, zoo, r_values, n, seed, update_rule="Bd", engine="rust", max_
 
 
 def save_run(run):
-    path = run_dir(run["name"]) / "run.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("x") as file:
-        json.dump(run, file, indent=2)
-        file.write("\n")
-    return path
+    return _save_frozen(run_dir(run["name"]) / "run.json", run)
 
 
 def load_run(name):
@@ -328,7 +342,7 @@ def block_inputs(cell_seed, n_nodes, start, stop):
     engine expands it with splitmix64) and starts at order[i % N], order a permutation fixed by the
     cell seed, so every N consecutive runs start once at every node. Both depend only on i, so any
     split into blocks gives the same runs."""
-    seeds =np.add(np.uint64(cell_seed), np.arange(start, stop, dtype=np.uint64), dtype=np.uint64)
+    seeds = np.add(np.uint64(cell_seed), np.arange(start, stop, dtype=np.uint64), dtype=np.uint64)
     order = np.random.default_rng(cell_seed).permutation(n_nodes)
     start_nodes = order[np.arange(start, stop) % n_nodes]
     return seeds, start_nodes
@@ -337,7 +351,7 @@ def block_inputs(cell_seed, n_nodes, start, stop):
 def cells(run, graphs):
     """One row per (graph, r) of the run, largest N first: n rounded up to a multiple of N (every
     start node gets the same number of runs) and the cell seed."""
-    graph_cells =graphs[["graph_idx", "hash", "n_nodes"]].merge(
+    graph_cells = graphs[["graph_idx", "hash", "n_nodes"]].merge(
         pd.DataFrame({"r": run["r_values"]}), how="cross")
     if isinstance(run["n"], int):
         graph_cells["n_runs"] = run["n"]
@@ -380,10 +394,3 @@ def stage_two_run(pilot_run, pilot_results, name, seed, target=HALF_WIDTH_TARGET
     run["pilot"] = pilot_run["name"]  # plots compare the two
     return run
 
-
-def describe_run(run):
-    graphs = pd.read_parquet(zoo_dir(run["zoo"]) / "graphs.parquet")
-    run_cells = cells(run, graphs)
-    print(f"Run: {run['name']}  zoo={run['zoo']}")
-    print(f"  {len(graphs):,} graphs, {len(run_cells):,} cells, {run_cells['n_runs'].sum():,} runs")
-    return {"n_graphs": len(graphs), "n_cells": len(run_cells), "runs": int(run_cells["n_runs"].sum())}

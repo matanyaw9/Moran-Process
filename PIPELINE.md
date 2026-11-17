@@ -30,7 +30,7 @@ model that was off by up to 196x, so a few chunks ran for hours on one core (fis
                   submissions.json    LSF job ids of each submission
                   results.jsonl       one line per finished block, append-only: the record of the run
                   report/             results.parquet, nodes.parquet, histograms.parquet, blocks.parquet,
-                                      verification.txt, written by finalize
+                                      verification.txt/.json, speed.json, written by finalize
                   logs/
 ```
 `<data>` is `$MORAN_GRAPHS_DATA` (default `/home/labs/pilpel/matanyaw/moran-graphs-data`). A run
@@ -94,7 +94,8 @@ A run whose zoo is not complete builds it first, with the same workers:
    a hash already kept is skipped, and a seedable recipe takes its next attempt. A recipe short of
    attempts gets more, and the replay runs again. The result is exactly `plan.build_zoo`'s, the
    serial build. Then it writes the zoo's files from the kept candidates.
-3. Each graph's properties, one task each, before any block: then properties.parquet.
+3. Each graph's properties, one task each, handed out before any block (blocks may start while the
+   last properties are still out): then properties.parquet. The report waits for it.
 
 Workers wait while the graphs are being built. `building.json` stops a second dispatcher from
 building the same zoo: a run whose zoo another run is building is refused until it is built.
@@ -105,15 +106,16 @@ Choosing the next block for a worker:
 3. Else the started cell with the most measured work left (runs left x seconds per run).
 
 Block size: a cell's first block is 1 run. Later blocks aim at 60 s from the cell's measured seconds
-per run, and are at most 4x the cell's previous block. N only orders unstarted cells, so a wrong
+per run, and are at most 4x the cell's largest block so far. N only orders unstarted cells, so a wrong
 estimate cannot create a tail.
 
 Failures:
 - A block not answered by its deadline (max(600 s, 10 x expected time)) goes back to the queue with
   the same [start, stop). A late duplicate answer is ignored: it would be identical anyway. A zoo
   task's length is not known in advance: its deadline is 600 s, doubled each time it goes out again.
-- An error while building the zoo (e.g. a recipe that cannot find `count` distinct graphs) stops
-  the dispatcher with that error.
+- An error stops the dispatcher with that error: in the dispatcher (e.g. a recipe that cannot find
+  `count` distinct graphs), or in a worker's task, whose worker sends the traceback back.
+- `run` and `resume` refuse while the run's dispatcher job is pending, running or suspended.
 - When nothing is left to hand out but blocks are in flight, up to 4 asking workers are told to wait
   (for re-issued blocks); the rest are told to stop.
 - If the dispatcher dies, workers retry for 5 minutes and exit. `resume` starts a new dispatcher:

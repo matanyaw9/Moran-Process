@@ -78,10 +78,10 @@ def print_run(name):
         print(f"  submitted {time.strftime('%Y-%m-%d %H:%M', time.localtime(sub['time']))}: "
               f"{sub['n_workers']} workers ({jobs})")
     print(f"ZOO {zoo['name']}: {zoo['description'] or '(no description)'}, seed {zoo['seed']}")
-    for i, s in enumerate(zoo["recipes"]):
-        kwargs = ", ".join(f"{k}={v!r}" for k, v in s["kwargs"].items())
-        matches = f", random_matches={s['random_matches']}" if s["random_matches"] else ""
-        print(f"  [{i:>3}] {s['factory']}({kwargs}) x{s['count']}{matches}")
+    for i, line in enumerate(zoo["recipes"]):
+        kwargs = ", ".join(f"{k}={v!r}" for k, v in line["kwargs"].items())
+        matches = f", random_matches={line['random_matches']}" if line["random_matches"] else ""
+        print(f"  [{i:>3}] {line['factory']}({kwargs}) x{line['count']}{matches}")
     print(f"  {len(graphs)} graphs built: {graphs['category'].value_counts().to_dict()}\n")
     print((path / "report" / "verification.txt").read_text())
 
