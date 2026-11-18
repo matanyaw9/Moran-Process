@@ -16,6 +16,7 @@ import networkx as nx
 import numpy as np
 import pandas as pd
 import plotly.express as px
+import plotly.graph_objects as go
 import seaborn as sns
 from matplotlib.colors import LogNorm, Normalize
 
@@ -154,6 +155,18 @@ def _versus_random(results):
     return results
 
 
+def stamp(fig, results):
+    """Writes the names of the runs `results` comes from (its `run` column, from load()) in a corner of
+    fig, so a figure always says which batch made it. Returns fig, so a notebook cell can end with it."""
+    text = ", ".join(sorted(results["run"].unique()))
+    if isinstance(fig, go.Figure):
+        fig.add_annotation(text=text, xref="paper", yref="paper", x=1, y=1, xanchor="right", yanchor="bottom",
+                           showarrow=False, font=dict(size=9, color="grey"))
+    else:  # matplotlib; bottom right, clear of the suptitle and of legends centered below the panels
+        fig.text(0.995, 0.003, text, ha="right", va="bottom", fontsize=6, color="0.5")
+    return fig
+
+
 def _error(df, col):
     """Error bar of a column as [below, above]: its 95% interval if the report has one, else None."""
     if f"{col}_lo" in df:
@@ -225,7 +238,7 @@ def hover_scatter(df, x, y, hover=HOVER, marker_by=None):
         for value, marker in markers.items():
             fig.add_scatter(x=[None], y=[None], mode="markers", marker=dict(color="grey", symbol=MARKERS[marker]),
                             name=f"{LABELS.get(marker_by, marker_by)} = {value}")
-    return fig
+    return stamp(fig, df)
 
 
 def sweep(ax, df, category, kwarg, y):
@@ -360,7 +373,7 @@ def versus_random(results, directed):
             ax.set_xlabel("N")
         ax_prob.legend(frameon=False, fontsize=9)
     fig.suptitle(f"Each {kind} graph type against random graphs of the same N and E (bands: their middle 95%), r = {r}")
-    return fig
+    return stamp(fig, results)
 
 
 def property_grid(df, y, properties, n_cols=4):
@@ -376,7 +389,7 @@ def property_grid(df, y, properties, n_cols=4):
     fig.supylabel(LABELS.get(y, y))
     fig.legend(*axes.flat[0].get_legend_handles_labels(), loc="outside lower center", ncols=df["category"].nunique(),
                frameon=False)
-    return fig
+    return stamp(fig, df)
 
 
 def precision(results, target=HALF_WIDTH_TARGET):
@@ -412,7 +425,7 @@ def precision(results, target=HALF_WIDTH_TARGET):
     fig.legend(*axes[0, 0].get_legend_handles_labels(), loc="outside lower center",
                ncols=df["category"].nunique() + (df["r"].nunique() if marker_by else 0), frameon=False)
     fig.suptitle(f"Monte Carlo precision per (graph, r); dashed: target half-width {target:.0%}")
-    return fig
+    return stamp(fig, results)
 
 
 def _density(hists):
@@ -461,7 +474,7 @@ def time_violins(results, hists, r, rows=None):
         ax.set(yscale="log", ylabel="fixation time (steps)", title=f"{label}, left; random, same N and E, right")
     axes[-1, 0].set_xlabel("N (numbers at the bottom: median CV of fixation time)")
     fig.suptitle(f"Fixation time given fixation, r = {r}")
-    return fig
+    return stamp(fig, results)
 
 
 def pilot_agreement(results):
@@ -495,7 +508,7 @@ def pilot_agreement(results):
                     title=f"{(z.abs() > Z95).mean():.1%} of {len(z)} cells beyond 1.96 (5% expected)")
         ax_hist.legend(frameon=False)
     fig.suptitle("Stage two against its pilot: independent estimates of the same cells")
-    return fig
+    return stamp(fig, stage_two)
 
 
 def random_noise_share(results):
@@ -520,7 +533,7 @@ def random_noise_share(results):
                title=f"{LABELS[metric]}: median {share[metric].median():.2f}")
     axes[0].legend(frameon=False)
     fig.suptitle("Random clouds: how much of the spread between random graphs is simulation noise")
-    return fig
+    return stamp(fig, results)
 
 
 def _save(fig, path):
@@ -552,7 +565,7 @@ def main():
         scatter(ax_spread, part, "mean_fixation_time", "fixation_time_sd")
         ax_joint.legend(frameon=False)
         fig.suptitle(f"r = {r}")
-        _save(fig, out / f"fixation_prob_vs_time_r{r}.png")
+        _save(stamp(fig, part), out / f"fixation_prob_vs_time_r{r}.png")
         for y in ("fixation_prob", "mean_fixation_time"):
             fig = property_grid(part, y, varying)
             fig.suptitle(f"r = {r}")
@@ -562,7 +575,7 @@ def main():
         fig, ax = plt.subplots(figsize=(7, 4.5))
         scatter(ax, results, "r", "fixation_prob")
         ax.legend(frameon=False)
-        _save(fig, out / "fixation_prob_vs_r.png")
+        _save(stamp(fig, results), out / "fixation_prob_vs_r.png")
 
 
 if __name__ == "__main__":

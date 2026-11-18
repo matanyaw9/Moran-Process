@@ -50,6 +50,10 @@ Data lives outside the repo (path from config), never inside it.
   results do not depend on blocks or workers (design: PIPELINE.md).
 - **Builders vs readers**: anything expensive is built by a job and only read by
   notebooks. A reader raises if its file is missing; it never computes silently.
+- **Every figure names its batch**: a figure drawn from results carries a stamp of the run(s)
+  it came from, `plots.stamp(fig, results)` (small grey text, bottom right; top right in
+  plotly). The figure functions in `plots.py` stamp themselves; a notebook cell that builds its
+  own figure ends with `stamp(fig, df)`. Graph drawings that come from no run get none.
 
 ## Correctness checklist (highest priority in review)
 - **Statistics**: fixation probability and mean fixation time must match the archived v1 engine within Monte Carlo
