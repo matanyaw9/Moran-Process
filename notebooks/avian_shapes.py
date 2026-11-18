@@ -15,9 +15,9 @@ def _():
     import pandas as pd
 
     from moran_graphs import theory
-    from moran_graphs.plots import COLORS, LABELS, heatmap, lines, load, time_violins
+    from moran_graphs.plots import COLORS, LABELS, heatmap, lines, load, stamp, time_violins
     from moran_graphs.PopulationGraph import PopulationGraph
-    return (COLORS, LABELS, PopulationGraph, heatmap, json, lines, load, mo, np, nx, pd, plt, theory,
+    return (COLORS, LABELS, PopulationGraph, heatmap, json, lines, load, mo, np, nx, pd, plt, stamp, theory,
             time_violins)
 
 
@@ -61,15 +61,25 @@ def _(mo):
     mo.md("""
     ## Configuration
 
-    The only cell to edit. Each figure is a list of rows of panels, `(column, title, scale)`;
-    any column listed under Load can go in a panel.
+    The only cell to edit. The dropdown picks the archived run, its rerun or the rerun's dB twin
+    (one run at a time: `load` refuses to mix Bd and dB runs). Each figure is a list of rows of
+    panels, `(column, title, scale)`; any column listed under Load can go in a panel.
     """)
     return
 
 
 @app.cell
-def _(LABELS):
-    RUNS = ["archive/2026-10-25-avian-shape-sweep"]
+def _(mo):
+    run_choice = mo.ui.dropdown(
+        ["archive/2026-10-25-avian-shape-sweep", "2026-11-18-avian-shape-sweep", "2026-11-18-avian-shape-sweep-dB"],
+        value="archive/2026-10-25-avian-shape-sweep", label="run")
+    run_choice
+    return (run_choice,)
+
+
+@app.cell
+def _(LABELS, run_choice):
+    RUNS = [run_choice.value]
     R_VALUES = [1.1]  # the figures need exactly one
     # any two of "n_nodes", "n_parabronchi", "l_parabronchi"; N = n x l + 3 fixes the third
     X = "n_parabronchi"  # x axis of the lines, columns of the heatmaps
@@ -188,13 +198,14 @@ def _(mo):
     fixation probability and time are exact (`theory.cycle`, Bd). The simulation should agree
     within its 95% interval (Wilson for `fixation_prob`, 1.96 SE for time); that is 28
     comparisons (14 rows, fixation probability and time), so one or two misses are expected by
-    chance.
+    chance. Bd runs only: `theory.py` has no dB formulas.
     """)
     return
 
 
 @app.cell
-def _(avian, np, theory):
+def _(avian, mo, np, theory):
+    mo.stop(avian["update_rule"].iloc[0] != "Bd", mo.md("A dB run: `theory.cycle` is Bd only, so no check."))
     _cycles = avian[avian["n_parabronchi"] == 1].sort_values(["is_directed", "n_nodes"])
     _exact = np.array([theory.cycle(N, r) for N, r in zip(_cycles["n_nodes"], _cycles["r"])])
     _check = _cycles[["name", "fixation_prob_lo", "fixation_prob", "fixation_prob_hi", "mean_fixation_time",
@@ -231,7 +242,7 @@ def _(mo):
 
 
 @app.cell
-def _(BY, COLORS, R_VALUES, UNDIRECTED_PANELS, X, lines, plt, random, undirected):
+def _(BY, COLORS, R_VALUES, UNDIRECTED_PANELS, X, lines, plt, random, stamp, undirected):
     _n_rows, _n_columns = len(UNDIRECTED_PANELS), max(map(len, UNDIRECTED_PANELS))
     _fig, _axes = plt.subplots(_n_rows, _n_columns, figsize=(7 * _n_columns, 5 * _n_rows), squeeze=False,
                                layout="constrained")
@@ -249,7 +260,7 @@ def _(BY, COLORS, R_VALUES, UNDIRECTED_PANELS, X, lines, plt, random, undirected
             _ax.set(yscale=_scale, ylabel=_title)
     _fig.legend(*_axes[0, 0].get_legend_handles_labels(), loc="outside right center", frameon=False, fontsize=9)
     _fig.suptitle(f"Undirected avian shapes against random graphs of the same N and E, r = {R_VALUES}")
-    _fig
+    stamp(_fig, undirected)
     return
 
 
@@ -276,7 +287,7 @@ def _(mo):
 
 
 @app.cell
-def _(BY, LABELS, R_VALUES, UNDIRECTED_PANELS, X, heatmap, plt, undirected):
+def _(BY, LABELS, R_VALUES, UNDIRECTED_PANELS, X, heatmap, plt, stamp, undirected):
     _n_rows, _n_columns = len(UNDIRECTED_PANELS), max(map(len, UNDIRECTED_PANELS))
     _fig, _axes = plt.subplots(_n_rows, _n_columns, figsize=(8 * _n_columns, 4.5 * _n_rows), squeeze=False,
                                layout="constrained")
@@ -284,7 +295,7 @@ def _(BY, LABELS, R_VALUES, UNDIRECTED_PANELS, X, heatmap, plt, undirected):
         for _ax, (_y, _title, _scale) in zip(_ax_row, _panel_row):
             heatmap(_ax, undirected, X, _y, BY, _title, _scale)
     _fig.suptitle(f"Undirected avian shapes over {LABELS.get(BY, BY)} and {LABELS.get(X, X)}, r = {R_VALUES}")
-    _fig
+    stamp(_fig, undirected)
     return
 
 
@@ -310,7 +321,7 @@ def _(mo):
 
 
 @app.cell
-def _(BY, DIRECTED_PANELS, LABELS, R_VALUES, X, directed, heatmap, plt):
+def _(BY, DIRECTED_PANELS, LABELS, R_VALUES, X, directed, heatmap, plt, stamp):
     _n_rows, _n_columns = len(DIRECTED_PANELS), max(map(len, DIRECTED_PANELS))
     _fig, _axes = plt.subplots(_n_rows, _n_columns, figsize=(8 * _n_columns, 4.5 * _n_rows), squeeze=False,
                                layout="constrained")
@@ -318,7 +329,7 @@ def _(BY, DIRECTED_PANELS, LABELS, R_VALUES, X, directed, heatmap, plt):
         for _ax, (_y, _title, _scale) in zip(_ax_row, _panel_row):
             heatmap(_ax, directed, X, _y, BY, _title, _scale)
     _fig.suptitle(f"Directed avian shapes over {LABELS.get(BY, BY)} and {LABELS.get(X, X)}, r = {R_VALUES}")
-    _fig
+    stamp(_fig, directed)
     return
 
 

@@ -27,18 +27,19 @@ def _(mo):
 
     ## Configuration
 
-    The only cell to edit. The dropdown picks the archived run or its rerun; open the notebook
-    twice to compare them side by side. One run at a time: never load a run together with its
-    pilot or stage two, their random clouds would be pooled.
+    The only cell to edit. The dropdown picks the archived run, its rerun or the rerun's dB twin;
+    open the notebook twice to compare them side by side. One run at a time: never load a run
+    together with its pilot or stage two, their random clouds would be pooled (and `load` refuses
+    to mix Bd and dB runs).
     """)
     return
 
 
 @app.cell
 def _(mo):
-    # Delete this dropdown with the archive once the rerun is accepted.
     run_choice = mo.ui.dropdown(
-        ["archive/2026-10-14-respiratory-size-sweep-2", "2026-11-18-respiratory-size-sweep"],
+        ["archive/2026-10-14-respiratory-size-sweep-2", "2026-11-18-respiratory-size-sweep",
+         "2026-11-18-respiratory-size-sweep-dB"],
         value="archive/2026-10-14-respiratory-size-sweep-2", label="run")
     run_choice
     return (run_choice,)
@@ -152,7 +153,7 @@ def _(mo):
     is the dashed well-mixed line. The random graphs are undirected, so for directed types the
     cloud matches N and E but not the edge directions.
 
-    Thick pale red line: the theory formula from `theory.py` (written out in the legend), the
+    Thick pale red line (Bd runs only, `theory.py` has no dB formulas): the theory formula from `theory.py` (written out in the legend), the
     anchor the simulated points should sit on within their error bars. Fixation probability and
     time for the cycle (both directions), directed line and directed star; fixation probability
     only for the star (no time formula yet) and for the directed single-root trees (line, star,

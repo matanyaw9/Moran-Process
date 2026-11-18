@@ -13,9 +13,9 @@ def _():
     import networkx as nx
     import pandas as pd
 
-    from moran_graphs.plots import COLORS, LABELS, heatmap, lines, load, sweep, time_violins
+    from moran_graphs.plots import COLORS, LABELS, heatmap, lines, load, stamp, sweep, time_violins
     from moran_graphs.PopulationGraph import PopulationGraph
-    return COLORS, LABELS, PopulationGraph, heatmap, json, lines, load, mo, nx, pd, plt, sweep, time_violins
+    return COLORS, LABELS, PopulationGraph, heatmap, json, lines, load, mo, nx, pd, plt, stamp, sweep, time_violins
 
 
 @app.cell
@@ -55,14 +55,26 @@ def _(mo):
     mo.md("""
     ## Configuration
 
-    The only cell to edit.
+    The only cell to edit. The dropdown picks the archived run, its rerun or the rerun's dB twin,
+    at one size or across sizes. One run at a time: `load` refuses to mix Bd and dB runs.
     """)
     return
 
 
 @app.cell
-def _():
-    RUNS = ["archive/2026-10-07-asymmetric-lungs-size-sweep"]
+def _(mo):
+    run_choice = mo.ui.dropdown(
+        ["archive/2026-10-07-asymmetric-lungs-size-sweep", "2026-11-18-asymmetric-lungs-size-sweep",
+         "2026-11-18-asymmetric-lungs-size-sweep-dB", "archive/2026-10-06-asymmetric-lungs",
+         "2026-11-18-asymmetric-lungs", "2026-11-18-asymmetric-lungs-dB"],
+        value="archive/2026-10-07-asymmetric-lungs-size-sweep", label="run")
+    run_choice
+    return (run_choice,)
+
+
+@app.cell
+def _(run_choice):
+    RUNS = [run_choice.value]
     R_VALUES = [1.1]  # the per-r figures need exactly one
     HUMAN_FLOW_RATIO = 0.326  # Kundu & Panchagnula 2023, the asymmetric_lung_graph default
     return RUNS, HUMAN_FLOW_RATIO, R_VALUES
@@ -119,7 +131,7 @@ def _(mo):
 
 
 @app.cell
-def _(COLORS, HUMAN_FLOW_RATIO, R_VALUES, plt, results, sweep):
+def _(COLORS, HUMAN_FLOW_RATIO, R_VALUES, plt, results, stamp, sweep):
     _fig, _axes = plt.subplots(2, 2, figsize=(12, 8.5), layout="constrained", sharex=True)
     _ys = ("fixation_prob", "mean_fixation_time", "fixation_prob_over_random", "mean_fixation_time_over_random")
     for _ax, _y in zip(_axes.flat, _ys):
@@ -130,7 +142,7 @@ def _(COLORS, HUMAN_FLOW_RATIO, R_VALUES, plt, results, sweep):
     _fig.colorbar(_points, ax=_axes, label="N")
     _axes[0, 0].legend(frameon=False)
     _fig.suptitle(f"r = {R_VALUES}")
-    _fig
+    stamp(_fig, results)
     return
 
 
@@ -167,7 +179,7 @@ def _(LABELS, json, pd, results):
 
 
 @app.cell
-def _(COLORS, HUMAN_FLOW_RATIO, R_VALUES, lines, lungs, panels, plt, results):
+def _(COLORS, HUMAN_FLOW_RATIO, R_VALUES, lines, lungs, panels, plt, results, stamp):
     _random = results[results["category"] == "Random"]
     _human = lungs[lungs["flow_ratio"] == HUMAN_FLOW_RATIO].sort_values("n_nodes")
     _fig, _axes = plt.subplots(2, 2, figsize=(14, 10), layout="constrained")
@@ -181,7 +193,7 @@ def _(COLORS, HUMAN_FLOW_RATIO, R_VALUES, lines, lungs, panels, plt, results):
         _ax.set(xscale="log", yscale=_yscale, ylabel=_ylabel)
     _fig.legend(*_axes[0, 0].get_legend_handles_labels(), loc="outside right center", frameon=False, fontsize=9)
     _fig.suptitle(f"Asymmetric lungs across sizes against random trees of the same N and E, r = {R_VALUES}")
-    _fig
+    stamp(_fig, results)
     return
 
 
@@ -207,7 +219,7 @@ def _(mo):
 
 
 @app.cell
-def _(HUMAN_FLOW_RATIO, R_VALUES, heatmap, lungs, panels, plt):
+def _(HUMAN_FLOW_RATIO, R_VALUES, heatmap, lungs, panels, plt, stamp):
     _fig, _axes = plt.subplots(2, 2, figsize=(16, 9), layout="constrained")
     for _ax, (_y, _label, _yscale) in zip(_axes.flat, panels):
         _grid = heatmap(_ax, lungs, "flow_ratio", _y, "target N", _label, _yscale)
@@ -215,7 +227,7 @@ def _(HUMAN_FLOW_RATIO, R_VALUES, heatmap, lungs, panels, plt):
         _ax.add_patch(plt.Rectangle((_human_column - 0.5, -0.5), 1, len(_grid), fill=False, lw=1.5))
         _ax.tick_params(axis="x", labelrotation=45)
     _fig.suptitle(f"Asymmetric lungs over target N and flow_ratio, r = {R_VALUES}")
-    _fig
+    stamp(_fig, lungs)
     return
 
 

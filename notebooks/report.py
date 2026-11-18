@@ -11,9 +11,10 @@ def _():
 
     from moran_graphs.hpc import load_report
     from moran_graphs.plan import DATA_ROOT
-    from moran_graphs.plots import load, pilot_agreement, precision, print_run, print_run_report, random_noise_share
+    from moran_graphs.plots import (load, pilot_agreement, precision, print_run, print_run_report, random_noise_share,
+                                    stamp)
     return (DATA_ROOT, load, load_report, mo, pilot_agreement, plt, precision, print_run, print_run_report,
-            random_noise_share)
+            random_noise_share, stamp)
 
 
 @app.cell
@@ -78,7 +79,7 @@ def _(print_run_report, run):
 
 
 @app.cell
-def _(plt, report):
+def _(plt, report, results, stamp):
     _blocks = report["blocks"].assign(started=lambda d: d["received"] - d["seconds"])
     _fig, (_ax_workers, _ax_durations) = plt.subplots(1, 2, figsize=(13, 4), layout="constrained")
     _t0 = _blocks["started"].min()
@@ -88,7 +89,7 @@ def _(plt, report):
                     title="Blocks per worker (gaps are idle time)")
     _ax_durations.hist(_blocks["seconds"], bins=30, color="#2a78d6")
     _ax_durations.set(xlabel="block time in simulate (s)", ylabel="blocks", title="Block durations (aim: 60 s)")
-    _fig
+    stamp(_fig, results)
     return
 
 
@@ -146,7 +147,7 @@ def _(pilot_agreement, results):
 
 
 @app.cell
-def _(mo, plt, results):
+def _(mo, plt, results, stamp):
     # One errorbar per graph only reads in a small run; large runs use their family notebook.
     _n_graphs = results["hash"].nunique()
     if _n_graphs > 30:
@@ -162,6 +163,7 @@ def _(mo, plt, results):
         _ax.set(ylabel="fixation probability (95% Wilson CI)")
         _ax.tick_params(axis="x", rotation=45)
         _ax.legend(frameon=False)
+        stamp(_out, results)
     _out
     return
 

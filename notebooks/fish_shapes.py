@@ -17,10 +17,10 @@ def _():
     from matplotlib.colors import LogNorm, Normalize
 
     from moran_graphs import theory
-    from moran_graphs.plots import COLORS, LABELS, lines, load, time_violins
+    from moran_graphs.plots import COLORS, LABELS, lines, load, stamp, time_violins
     from moran_graphs.PopulationGraph import PopulationGraph
     return (COLORS, LABELS, LogNorm, Normalize, PopulationGraph, json, lines, load, mo, np, nx, pd, plt, sns,
-            theory, time_violins)
+            stamp, theory, time_violins)
 
 
 @app.cell
@@ -74,14 +74,24 @@ def _(mo):
     mo.md("""
     ## Configuration
 
-    The only cell to edit.
+    The only cell to edit. The dropdown picks the archived run, its rerun or the rerun's dB twin.
+    One run at a time: `load` refuses to mix Bd and dB runs.
     """)
     return
 
 
 @app.cell
-def _():
-    RUNS = ["archive/2026-10-25-fish-shape-sweep"]
+def _(mo):
+    run_choice = mo.ui.dropdown(
+        ["archive/2026-10-25-fish-shape-sweep", "2026-11-18-fish-shape-sweep", "2026-11-18-fish-shape-sweep-dB"],
+        value="archive/2026-10-25-fish-shape-sweep", label="run")
+    run_choice
+    return (run_choice,)
+
+
+@app.cell
+def _(run_choice):
+    RUNS = [run_choice.value]
     R_VALUES = [1.1]  # the figures need exactly one
     return RUNS, R_VALUES
 
@@ -146,13 +156,15 @@ def _(mo):
     `lamellae` = N - 2 lamellae on it. The center node touches everything, so this is exactly
     the star K_{1,N-1}, whose fixation probability is known (`theory.star`, Bd). The simulation
     should agree within its 95% Wilson interval; that is 7 comparisons, one per size.
-    `theory.star` gives no fixation time, so only `fixation_prob` is checked.
+    `theory.star` gives no fixation time, so only `fixation_prob` is checked. Bd runs only:
+    `theory.py` has no dB formulas.
     """)
     return
 
 
 @app.cell
-def _(fish, theory):
+def _(fish, mo, theory):
+    mo.stop(fish["update_rule"].iloc[0] != "Bd", mo.md("A dB run: `theory.star` is Bd only, so no check."))
     _stars = fish[(fish["n_rods"] == 1) & (fish["l_rod"] == 1)].sort_values("n_nodes")
     _check = _stars[["n_nodes", "lamellae", "fixation_prob_lo", "fixation_prob", "fixation_prob_hi"]].assign(
         fixation_prob_exact=[theory.star(N, r)[0] for N, r in zip(_stars["n_nodes"], _stars["r"])])
@@ -180,7 +192,7 @@ def _(mo):
 
 
 @app.cell
-def _(LogNorm, Normalize, R_VALUES, np, plt):
+def _(LogNorm, Normalize, R_VALUES, np, plt, stamp):
     def shape_panels(df, y, title, scale):
         values = df[y]
         if scale == "log":
@@ -200,7 +212,7 @@ def _(LogNorm, Normalize, R_VALUES, np, plt):
         axes.flat[len(sizes)].axis("off")
         fig.colorbar(dots, ax=axes, label=title)
         fig.suptitle(f"{title}, r = {R_VALUES[0]}")
-        return fig
+        return stamp(fig, df)
     return (shape_panels,)
 
 
@@ -234,7 +246,7 @@ def _(mo):
 
 
 @app.cell
-def _(COLORS, LABELS, R_VALUES, fish, lines, plt, random):
+def _(COLORS, LABELS, R_VALUES, fish, lines, plt, random, stamp):
     _edges = (("l_rod == 1", "n_rods"), ("lamellae == 0", "n_rods"), ("n_rods == 1", "l_rod"))
     _rows = (("fixation_prob_over_random", LABELS["fixation_prob_over_random"], "linear"),
              ("fixation_prob", LABELS["fixation_prob"], "linear"),
@@ -253,7 +265,7 @@ def _(COLORS, LABELS, R_VALUES, fish, lines, plt, random):
             lines(_ax, fish.query(_edge), _x, _y, by="n_nodes")
             _ax.set(xscale="log", yscale=_yscale, ylabel=_ylabel)
     _fig.legend(*_axes[1, 0].get_legend_handles_labels(), loc="outside right center", frameon=False, fontsize=9)
-    _fig
+    stamp(_fig, fish)
     return
 
 
@@ -279,7 +291,7 @@ def _(mo):
 
 
 @app.cell
-def _(R_VALUES, np, plt, random):
+def _(R_VALUES, np, plt, random, stamp):
     from moran_graphs.plots import _error  # the error bars lines() draws
 
     def line_panels(df, x, xscale, lines_by, rows, panels_by="n_nodes"):
@@ -310,7 +322,7 @@ def _(R_VALUES, np, plt, random):
         fig.legend([handles[value] for value in values], [f"{lines_by} = {value}" for value in values],
                    loc="outside right center", frameon=False, fontsize=8, ncols=1 + len(values) // 20)
         fig.suptitle(f"One line per {lines_by}, r = {R_VALUES[0]}")
-        return fig
+        return stamp(fig, df)
     return (line_panels,)
 
 
@@ -328,10 +340,10 @@ def _(LABELS, fish, line_panels, mo):
 
 
 @app.cell
-def _(fish, sns):
-    sns.relplot(fish, kind="scatter", row="n_rods", col="n_nodes",
-                x="mean_fixation_time_over_random", y="fixation_prob", hue="lamellae",
-                facet_kws={"sharey": True}).figure
+def _(fish, sns, stamp):
+    stamp(sns.relplot(fish, kind="scatter", row="n_rods", col="n_nodes",
+                      x="mean_fixation_time_over_random", y="fixation_prob", hue="lamellae",
+                      facet_kws={"sharey": True}).figure, fish)
     return
 
 
@@ -353,7 +365,7 @@ def _(mo):
 
 
 @app.cell
-def _(COLORS, LABELS, LogNorm, R_VALUES, fish, plt, random):
+def _(COLORS, LABELS, LogNorm, R_VALUES, fish, plt, random, stamp):
     _fig, _axes = plt.subplots(2, 2, figsize=(13, 9), layout="constrained")
     for _column, _x, _xlabel, _xscale in ((0, "max_degree", "largest degree / N", "log"),
                                           (1, "average_shortest_path_length", "mean shortest path", "log")):
@@ -371,7 +383,7 @@ def _(COLORS, LABELS, LogNorm, R_VALUES, fish, plt, random):
     _fig.colorbar(_dots, ax=_axes, label="N")
     _axes[0, 0].legend(frameon=False, fontsize=9)
     _fig.suptitle(f"Every fish shape against its hub strength and its depth, r = {R_VALUES[0]}")
-    _fig
+    stamp(_fig, fish)
     return
 
 
