@@ -10,11 +10,11 @@ def _():
     import matplotlib.pyplot as plt
 
     from moran_graphs.hpc import load_report
-    from moran_graphs.plan import DATA_ROOT
+    from moran_graphs.plan import DATA_ROOT, load_run
     from moran_graphs.plots import (load, pilot_agreement, precision, print_run, print_run_report, random_noise_share,
                                     stamp)
-    return (DATA_ROOT, load, load_report, mo, pilot_agreement, plt, precision, print_run, print_run_report,
-            random_noise_share, stamp)
+    return (DATA_ROOT, load, load_report, load_run, mo, pilot_agreement, plt, precision, print_run,
+            print_run_report, random_noise_share, stamp)
 
 
 @app.cell
@@ -30,10 +30,13 @@ def _(mo):
 
 
 @app.cell
-def _(DATA_ROOT, mo):
-    # Finalized runs only: finalize writes verification.json last. Names start with the date.
-    finished = sorted(p.parent.parent.name for p in (DATA_ROOT / "runs").glob("*/report/verification.json"))
-    run = mo.ui.dropdown(finished, value=finished[-1], label="run")
+def _(DATA_ROOT, load_run, mo):
+    # Finalized runs only: finalize writes verification.json last. Names start with the date. Pilots are left
+    # out once their stage two is done: its report compares the two (pilot agreement).
+    _finished = sorted(p.parent.parent.name for p in (DATA_ROOT / "runs").glob("*/report/verification.json"))
+    _pilots = {load_run(name).get("pilot") for name in _finished}
+    _runs = [name for name in _finished if name not in _pilots]
+    run = mo.ui.dropdown(_runs, value=_runs[-1], label="run")
     run
     return (run,)
 

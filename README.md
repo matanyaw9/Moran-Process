@@ -38,22 +38,24 @@ and `fish_shapes.py` hold each family's science figures, with the runs to read l
 The design (zoos, runs, dispatcher, seeds, files) is in [PIPELINE.md](PIPELINE.md). Data goes to
 `$MORAN_GRAPHS_DATA` (default `/home/labs/pilpel/matanyaw/moran-graphs-data`), never into the repo.
 
-1. **Write a plan script** in `plans/` that saves a zoo (graph recipes and a seed) and the runs on it (r values, n,
-   seed, update rule, engine): `recipe`, `make_zoo`, `save_zoo`, `make_run`, `save_run` from `moran_graphs.plan`.
-   Copy one, e.g. `plans/2026-11-18-classical-31N.py`, then `python plans/<script>.py`. Zoos and runs are frozen once saved
-   (`save_*` refuses to overwrite), so a change is a new name.
-2. **Run:**
+1. **Write a plan script** in `plans/` that defines `zoo` (graph recipes and a seed) and `runs` on it (r values, n,
+   seed, update rule, engine, and `stage_two=True` for a pilot): `recipe`, `make_zoo` and `make_run` from
+   `moran_graphs.plan`. Copy one, e.g. `plans/2026-11-24-fish-factorial-sweep.py`. The script saves nothing itself.
+2. **Run it, in one command:**
    ```
-   python -m moran_graphs.hpc run <run> --workers K             # dispatcher job + array of K worker jobs
-   python -m moran_graphs.hpc run <run> --workers K --local     # on an inode or your own computer, K processes
+   python -m moran_graphs.hpc run plans/<plan>.py --workers K           # dispatcher job + array of K worker jobs
+   python -m moran_graphs.hpc run plans/<plan>.py --workers K --local   # on an inode or your own computer, K processes
    ```
-   If the run's zoo is not built yet, the same workers build it first (graphs, then their properties), then
-   simulate; the dispatcher writes the report when every cell is complete. Optional `--queue` (default
-   `gsla-cpu`) and `--memory-mb` (per worker). The number of workers does not change any result.
-3. **Optional, a zoo alone:** `python -m moran_graphs.hpc zoo <zoo> --workers K` builds a zoo without running
-   anything, to look at its graphs first.
-4. **Watch:** `python -m moran_graphs.hpc status <run>` (or `<zoo>`). **Recover:** if the dispatcher stopped, `resume <run>
-   --workers K` hands out only the runs missing from `results.jsonl`; `finalize <run>` rewrites the report (in a job or on an inode: a big run's finalize takes minutes and GBs).
+   This saves the zoo and the runs (frozen: a changed run needs a new name), builds the zoo if needed (graphs, then
+   their properties), then simulates the runs one after another with the same workers, writing each run's report.
+   A pilot is followed by its stage two (`<pilot>-stage-two`, n per cell from the pilot's report); once that is done,
+   the pilot's `results.jsonl` is deleted and its report kept. Optional `--queue` (default `gsla-cpu`) and
+   `--memory-mb` (per worker). The number of workers does not change any result.
+3. **Optional, a zoo alone:** `python -m moran_graphs.hpc zoo plans/<plan>.py --workers K` builds the zoo without
+   simulating anything, to look at its graphs first.
+4. **Watch:** `python -m moran_graphs.hpc status <plan>`. **Recover:** if the dispatcher stopped, `run` the plan again:
+   finished runs are skipped and the others go on from `results.jsonl`. `finalize <run>` rewrites a run's report (in a
+   job or on an inode: a big run's finalize takes minutes and GBs).
 5. **Read:** `<data>/runs/<run>/report/` holds `verification.txt` (read it first), `results.parquet` (one row per graph
    and r), `nodes.parquet` (per start node), `histograms.parquet` (fixation time histograms) and `blocks.parquet`
    (timing). `hpc.load_report("<run>")` loads them with `speed.json`; graph properties are in

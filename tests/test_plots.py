@@ -5,6 +5,7 @@ matplotlib.use("Agg")
 
 from moran_graphs import hpc, plan, plots
 from moran_graphs.PopulationGraph import PopulationGraph
+from test_hpc import write_plan
 
 
 @pytest.fixture(scope="module")
@@ -18,15 +19,9 @@ def pilot_and_stage_two(tmp_path_factory):
         plan.recipe(PopulationGraph.cycle_graph, n_nodes=8, random_matches=3),
         plan.recipe(PopulationGraph.star_graph, n_nodes=8),
     ], seed=3)
-    plan.save_zoo(zoo)
-    hpc.submit_zoo("plots-zoo", workers=2, local=True)
-    pilot = plan.make_run("pilot", "plots-zoo", [1.0, 2.0], 2000, seed=4)
-    plan.save_run(pilot)
-    pilot_report = hpc.submit_run("pilot", workers=2, local=True)
-    stage_two = plan.stage_two_run(pilot, pilot_report["results"], "stage-two", seed=5)
-    plan.save_run(stage_two)
-    hpc.submit_run("stage-two", workers=2, local=True)
-    yield "pilot", "stage-two"
+    pilot = plan.make_run("pilot", "plots-zoo", [1.0, 2.0], 2000, seed=4, stage_two=True)
+    hpc.submit(write_plan(tmp_path, "plots", zoo, [pilot]), workers=2, local=True)
+    yield "pilot", "pilot-stage-two"
     mp.undo()
 
 

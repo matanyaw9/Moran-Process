@@ -9,6 +9,10 @@ model that was off by up to 196x, so a few chunks ran for hours on one core (fis
 
 - **zoo**: a named, frozen population of graphs, built once from recipes.
 - **run**: simulation settings applied to one zoo: r values, n, update rule, engine, seed.
+- **plan**: a script in `plans/` that defines one zoo and the runs on it, launched with one command.
+- **pilot**, **stage two**: a run made with `stage_two=True` is a pilot. Once it is done, the plan's
+  dispatcher saves and serves `<pilot>-stage-two`: the same zoo, seed = pilot seed + 100, and n per
+  cell for a 95% relative CI half-width of 2% (`plan.stage_two_run`). The two are not pooled.
 - **cell**: one (graph, r) pair of a run. Its runs are numbered 0 .. n_runs - 1.
 - **block**: a range of run numbers [start, stop) of one cell, about a minute of work.
 - **task**: what the dispatcher hands out: a graph attempt or a graph's properties (while the zoo is
@@ -23,18 +27,23 @@ model that was off by up to 196x, so a few chunks ran for hours on one core (fis
                   graphs.parquet      graph_idx, hash, name, category, factory, recipe_idx, kwargs, n_nodes, n_edges
                   graphs/*.npy        CSR arrays and node positions of all graphs, memory-mapped
                   properties.parquet  structural metrics by hash. Written last: the zoo is complete
-                  building.json       while a dispatcher builds the zoo: which run (or `zoo` command)
+                  building.json       while a dispatcher builds the zoo: which plan
                   candidates/         graph attempts while the zoo is being built, removed after
-<data>/runs/<run>/run.json            zoo, r_values, n, update_rule, engine, seed, max_steps. Written once
-                  dispatcher.json     ip, port, token of the live dispatcher
-                  submissions.json    each launch: LSF job ids, the code's commit, uncommitted changes, engine build time
-                  results.jsonl       one line per finished block, append-only: the record of the run
+<data>/runs/<run>/run.json            zoo, r_values, n, update_rule, engine, seed, max_steps, stage_two
+                                      (a stage two also names its pilot). Written once
+                  submissions.json    each time a dispatcher started on the run: its plan's launch (LSF job ids,
+                                      the code's commit, uncommitted changes, engine build time), time = that start
+                  results.jsonl       one line per finished block, append-only: the record of the run. A pilot's
+                                      is deleted once its stage two is done; its report stays
                   report/             results.parquet, nodes.parquet, histograms.parquet, blocks.parquet,
-                                      verification.txt/.json, speed.json, written by finalize
-                  logs/
+                                      speed.json, verification.txt/.json (last), written by finalize
+<data>/plans/<plan>/plan.json         the zoo, the runs in order, the script's path. Rewritten at each launch
+                    dispatcher.json   ip, port, token of the live dispatcher
+                    submissions.json  each launch
+                    logs/
 ```
 `<data>` is `$MORAN_GRAPHS_DATA` (default `/home/labs/pilpel/matanyaw/moran-graphs-data`). A run
-uses one zoo. Worker count, queue and memory are command-line options, not part of a run: they cannot
+uses one zoo. Worker count, queue and memory are command-line options, not part of a plan: they cannot
 change any number.
 
 ## Seeds
@@ -87,7 +96,12 @@ it runs in the calling process with K worker subprocesses on 127.0.0.1. It write
 A task has a `kind`. A block carries graph_idx, n_nodes, r, start, stop, cell seed, update_rule,
 engine, max_steps.
 
-A run whose zoo is not complete builds it first, with the same workers:
+A plan's dispatcher serves its runs one after another, in the plan's order, each pilot followed by its
+stage two (saved once the pilot's report exists). It finalizes each run before the next; the workers
+wait meanwhile (2 min for a 900 MB results.jsonl) and carry on with the next run. Runs already done
+(verification not FAIL) are skipped, so launching a plan again goes on where it stopped.
+
+A plan whose zoo is not complete builds it first, with the same workers:
 1. Graph attempts, one task each, largest graphs first. Attempt k of recipe i always uses the k-th
    draw of recipe i's seed stream, whether earlier attempts are kept or not, so attempts can be built
    in any order. The worker leaves the graph in `candidates/` and sends back its hash.
@@ -99,7 +113,7 @@ A run whose zoo is not complete builds it first, with the same workers:
    last properties are still out): then properties.parquet. The report waits for it.
 
 Workers wait while the graphs are being built. `building.json` stops a second dispatcher from
-building the same zoo: a run whose zoo another run is building is refused until it is built.
+building the same zoo: a plan whose zoo another plan is building is refused until it is built.
 
 Choosing the next block for a worker:
 1. The worker's current cell, if it has runs not yet handed out (the graph is already loaded).
@@ -116,32 +130,36 @@ Failures:
   task's length is not known in advance: its deadline is 600 s, doubled each time it goes out again.
 - An error stops the dispatcher with that error: in the dispatcher (e.g. a recipe that cannot find
   `count` distinct graphs), or in a worker's task, whose worker sends the traceback back.
-- `run` and `resume` refuse while the run's dispatcher job is pending, running or suspended.
-- When nothing is left to hand out but blocks are in flight, up to 4 asking workers are told to wait
-  (for re-issued blocks); the rest are told to stop.
-- If the dispatcher dies, workers retry for 5 minutes and exit. `resume` starts a new dispatcher:
-  it reads `results.jsonl` (dropping a half-written last line) and hands out every run not in it.
+- `run` refuses while the plan's dispatcher job is pending, running or suspended.
+- Task ids are random, so a late answer to a task of an earlier run of the plan matches nothing.
+- When nothing is left to hand out but blocks are in flight, all asking workers are told to wait if
+  another run follows; in the plan's last run up to 4 wait (for re-issued blocks) and the rest stop.
+- If the dispatcher dies, workers retry for 10 minutes and exit. `run` on the plan starts a new
+  dispatcher: it reads each unfinished run's `results.jsonl` (dropping a half-written last line) and
+  hands out every run not in it.
 - With work left, no block out and no worker asking for 3 hours (or, with `--local`, once every
-  worker has exited), the dispatcher gives up and leaves the rest to `resume`.
-- When every cell is complete, the dispatcher kills the run's worker array (pending elements would
-  find no one to ask), runs finalize and exits.
+  worker has exited), the dispatcher gives up and leaves the rest to the next `run` of the plan.
+- A run whose report FAILs verification stops the plan. When every run is done, the dispatcher
+  kills the plan's worker array (pending elements would find no one to ask) and exits.
 
 ## Commands
 
 ```
-python -m moran_graphs.hpc run <run> --workers K [--local] [--queue gsla-cpu] [--memory-mb M]
-python -m moran_graphs.hpc zoo <zoo> --workers K [--local]     optional: build a zoo without a run
-python -m moran_graphs.hpc status <run or zoo>
-python -m moran_graphs.hpc resume <run> --workers K [--local]
+python -m moran_graphs.hpc run plans/<plan>.py --workers K [--local] [--queue gsla-cpu] [--memory-mb M]
+python -m moran_graphs.hpc zoo plans/<plan>.py --workers K [--local]    optional: build the zoo alone
+python -m moran_graphs.hpc status <plan>
 python -m moran_graphs.hpc finalize <run>
 ```
-`run` builds the zoo first when it is not complete. `zoo` is for looking at a zoo before running it.
-Zoos and runs are defined in scripts under `plans/`:
+`run` saves the plan's zoo and runs (an unchanged one saved again is no change; a changed one is
+refused: it needs a new name), builds the zoo if it is not complete, then serves the runs. On a plan
+that stopped, it goes on. `zoo` is for looking at a zoo before running it. A plan script defines `zoo`
+and `runs` and saves nothing itself:
 ```python
 avian = [recipe(PopulationGraph.avian_graph, n_parabronchi=n, l_parabronchi=l) for n, l in shapes]
-save_zoo(make_zoo("avian-shapes", avian, seed=5))
-save_run(make_run("avian-shapes-pilot", zoo="avian-shapes", r_values=[1.1], n=10_000, seed=5))
+zoo = make_zoo("avian-shapes", avian, seed=5)
+runs = [make_run("avian-shapes", zoo="avian-shapes", r_values=[1.1], n=10_000, seed=5, stage_two=True)]
 ```
+Two runs of a plan may not share a seed (stage twos included).
 
 ## Later
 

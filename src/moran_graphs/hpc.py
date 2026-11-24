@@ -1,14 +1,16 @@
-"""Running zoos and runs: a dispatcher hands out tasks to workers, here or on WEXAC LSF. The tasks
-are a zoo's graph attempts and graph properties (when the zoo is not built yet), then blocks of runs.
+"""Running plans: a dispatcher hands out tasks to workers, here or on WEXAC LSF. The tasks are a
+zoo's graph attempts and graph properties (when the zoo is not built yet), then blocks of runs, one
+run of the plan after another.
 
-    python -m moran_graphs.hpc run <run> --workers K [--local]      build the zoo if needed, simulate, report
-    python -m moran_graphs.hpc zoo <zoo> --workers K [--local]      only build a zoo, to look at it first
-    python -m moran_graphs.hpc status <run or zoo>
-    python -m moran_graphs.hpc resume <run> --workers K [--local]   continue from results.jsonl
-    python -m moran_graphs.hpc finalize <run>                       rewrite the report from results.jsonl
+    python -m moran_graphs.hpc run plans/<plan>.py --workers K [--local]   build the zoo if needed, then
+                                        simulate each run (and its stage two), with a report for each
+    python -m moran_graphs.hpc zoo plans/<plan>.py --workers K [--local]   only build the zoo, to look at it first
+    python -m moran_graphs.hpc status <plan>
+    python -m moran_graphs.hpc finalize <run>                              rewrite a run's report from results.jsonl
 
-On WEXAC the dispatcher is a 1-core job and the workers an array that starts after it. With --local
-the dispatcher runs in this process and the workers are subprocesses. See PIPELINE.md.
+`run` on a plan that stopped goes on from where it stopped. On WEXAC the dispatcher is a 1-core job
+and the workers an array that starts after it. With --local the dispatcher runs in this process and
+the workers are subprocesses. See PIPELINE.md.
 """
 
 import argparse
@@ -26,6 +28,7 @@ import time
 import traceback
 from collections import defaultdict
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 
@@ -36,9 +39,10 @@ import scipy.sparse as sp
 from moran_graphs.PopulationGraph import graph_size
 from moran_graphs import _engine
 from moran_graphs.engine import CENSORED, ENGINES, EXTINCT, FIXED, HIST_BINS, summarize_block
-from moran_graphs.plan import (attempt_seeds, block_inputs, build_candidate, cells, graph_properties, load_run,
-                               load_zoo, read_graph, run_dir, select_graphs, write_atomic, write_zoo_graphs,
-                               write_zoo_properties, zoo_dir)
+from moran_graphs.plan import (STAGE_TWO_SEED_OFFSET, attempt_seeds, block_inputs, build_candidate, cells,
+                               graph_properties, load_plan, load_run, load_zoo, plan_dir, read_graph, run_dir,
+                               save_plan, save_run, select_graphs, stage_two_name, stage_two_run, write_atomic,
+                               write_zoo_graphs, write_zoo_properties, zoo_dir)
 
 BLOCK_SECONDS = 60  # target block length: bounds the run's tail and the work lost when a worker dies
 MIN_DEADLINE = 600  # an unanswered block goes out again after this, or after 10x its expected time
@@ -82,10 +86,13 @@ def _bsub(directory, job_name, args, queue, memory_mb, array=None, wait=None):
     return match.group(1)
 
 
-def _record_submission(directory, version, **job_ids):
+def _submissions(directory):
     path = directory / "submissions.json"
-    submissions = json.loads(path.read_text()) if path.exists() else []
-    _write_json(path, submissions + [{"time": time.time(), **job_ids, **version}])
+    return json.loads(path.read_text()) if path.exists() else []
+
+
+def _record_submission(directory, submission):
+    _write_json(directory / "submissions.json", _submissions(directory) + [submission])
 
 
 def _code_version():
@@ -101,18 +108,11 @@ def _code_version():
 
 
 def _kill_workers(directory):
-    """Kills the worker arrays submitted from a run's (or a zoo's) folder: once its dispatcher is gone,
-    workers still pending would only start to find no one to ask."""
-    path = directory / "submissions.json"
-    for submission in json.loads(path.read_text()) if path.exists() else []:
+    """Kills the worker arrays submitted from a plan's folder: once its dispatcher is gone, workers
+    still pending would only start to find no one to ask."""
+    for submission in _submissions(directory):
         if "workers" in submission:  # not a --local launch
             subprocess.run(["bkill", submission["workers"]], capture_output=True)
-
-
-def _job_dir(name, zoo_only):
-    """Where a dispatcher keeps its address, submissions and logs: its run's folder, or its zoo's when
-    it only builds the zoo."""
-    return zoo_dir(name) if zoo_only else run_dir(name)
 
 
 def _zoo_complete(zoo):
@@ -120,8 +120,8 @@ def _zoo_complete(zoo):
 
 
 def _claim_zoo(zoo, owner):
-    """Claims the building of an incomplete zoo for `owner` (a run, or "zoo <name>"), so that two
-    dispatchers never build the same zoo. The owner may claim it again (resume); anyone else is
+    """Claims the building of an incomplete zoo for `owner` (a plan), so that two dispatchers never
+    build the same zoo. The owner may claim it again (launched again); anyone else is
     refused until it is built. building.json goes once the zoo's properties are written."""
     path = zoo_dir(zoo) / "building.json"
     try:
@@ -134,74 +134,67 @@ def _claim_zoo(zoo, owner):
                                f"(or delete {path} if that build is dead)") from None
 
 
-def submit_zoo(name, workers, local=False, queue="gsla-cpu", memory_mb=WORKER_MEMORY_MB):
-    """Builds a zoo, graphs then properties, without simulating anything: to look at it before a run.
-    A run builds its zoo by itself when it needs to."""
-    if _zoo_complete(name):
-        print(f"zoo {name} is built already")
+def submit(path, workers, local=False, queue="gsla-cpu", memory_mb=WORKER_MEMORY_MB, zoo_only=False):
+    """Saves a plan script's zoo and runs (unchanged ones saved again are no change) and starts the
+    plan's dispatcher and workers, which go on from wherever an earlier launch stopped. zoo_only builds
+    the zoo and simulates nothing, to look at it first."""
+    name = Path(path).stem
+    _refuse_second_dispatcher(plan_dir(name))
+    plan = save_plan(path)
+    if zoo_only and _zoo_complete(plan["zoo"]):
+        print(f"zoo {plan['zoo']} is built already")
         return
-    _refuse_second_dispatcher(zoo_dir(name))
-    _claim_zoo(name, f"zoo {name}")
-    _launch(name, workers, local, queue, memory_mb, zoo_only=True)
+    if not zoo_only and all(_run_done(run) for run, _ in _plan_runs(name)):
+        print(f"every run of {name} is done already")
+        return
+    if not _zoo_complete(plan["zoo"]):
+        _claim_zoo(plan["zoo"], name)
+    _launch(name, workers, local, queue, memory_mb, zoo_only)
 
 
-def submit_run(name, workers, local=False, queue="gsla-cpu", memory_mb=WORKER_MEMORY_MB):
-    """Starts a run: its dispatcher first finishes the zoo if needed (graphs, properties), then hands
-    out the blocks, then writes the report. Local runs return the report."""
-    if (run_dir(name) / "results.jsonl").exists():
-        raise FileExistsError(f"{name} has results already: use resume")
-    _refuse_second_dispatcher(run_dir(name))
-    zoo = load_run(name)["zoo"]
-    if not _zoo_complete(zoo):
-        _claim_zoo(zoo, name)
-    return _launch(name, workers, local, queue, memory_mb)
-
-
-def resume(name, workers, local=False, queue="gsla-cpu", memory_mb=WORKER_MEMORY_MB):
-    """Continues a run whose dispatcher stopped: a new one finishes the zoo if needed and hands out
-    every run results.jsonl lacks."""
-    _refuse_second_dispatcher(run_dir(name))
-    return _launch(name, workers, local, queue, memory_mb)
+def _dispatcher_alive(directory):
+    """A plan's dispatcher answers, or LSF has it pending, running or suspended (it may be busy, e.g.
+    writing a report, or not started yet)."""
+    return _live_status(directory) is not None or _dispatcher_state(directory) not in (None, "DONE", "EXIT")
 
 
 def _refuse_second_dispatcher(directory):
-    """Two dispatchers of one run (or zoo build) would hand out the same work into the same files. A
-    dispatcher that does not answer may still be pending, suspended or busy, so LSF has the last word."""
-    state = _dispatcher_state(directory)
-    if _live_status(directory) is not None or state not in (None, "DONE", "EXIT"):
-        raise RuntimeError(f"{directory.name} has a dispatcher ({state or 'answering'}): wait for it, or bkill it first")
+    """Two dispatchers of one plan would hand out the same work into the same files."""
+    if _dispatcher_alive(directory):
+        raise RuntimeError(f"{directory.name} has a dispatcher already: wait for it, or bkill it first")
 
 
-def _launch(name, workers, local, queue, memory_mb, zoo_only=False):
-    directory = _job_dir(name, zoo_only)
+def _launch(plan, workers, local, queue, memory_mb, zoo_only):
+    directory = plan_dir(plan)
     (directory / "logs").mkdir(parents=True, exist_ok=True)
     (directory / "dispatcher.json").unlink(missing_ok=True)  # a stale address would mislead the workers
-    args = f"{name} --zoo" if zoo_only else name
     version = _code_version()  # before any job exists: if git fails, nothing runs unrecorded
     if not local:
-        dispatcher_job = _bsub(directory, f"{name}_dispatcher", f"dispatcher {args}", queue, JOB_MEMORY_MB)
-        workers_job = _bsub(directory, f"{name}_worker", f"worker {args}", queue, memory_mb, array=workers,
+        zoo_flag = " --zoo" if zoo_only else ""
+        dispatcher_job = _bsub(directory, f"{plan}_dispatcher", f"dispatcher {plan}{zoo_flag}", queue, JOB_MEMORY_MB)
+        workers_job = _bsub(directory, f"{plan}_worker", f"worker {plan}", queue, memory_mb, array=workers,
                             wait=f"started({dispatcher_job})")
-        _record_submission(directory, version, dispatcher=dispatcher_job, workers=workers_job, n_workers=workers)
-        return None
-    _record_submission(directory, version, local=True, n_workers=workers)
-    command = [sys.executable, "-u", "-m", "moran_graphs.hpc", "worker", *args.split()]
+        _record_submission(directory, {"time": time.time(), "dispatcher": dispatcher_job, "workers": workers_job,
+                                       "n_workers": workers, **version})
+        print(f"follow it with: python -m moran_graphs.hpc status {plan}")
+        return
+    _record_submission(directory, {"time": time.time(), "local": True, "n_workers": workers, **version})
+    command = [sys.executable, "-u", "-m", "moran_graphs.hpc", "worker", plan]
     processes = [subprocess.Popen(command, env={**os.environ, "LSB_JOBINDEX": str(index)})
                  for index in range(1, workers + 1)]
     try:
-        finished = dispatcher(name, local=True, workers_alive=lambda: any(p.poll() is None for p in processes),
+        finished = dispatcher(plan, local=True, workers_alive=lambda: any(p.poll() is None for p in processes),
                               zoo_only=zoo_only)
     finally:
         for process in processes:
             process.terminate()  # those still waiting for work that will not come
             process.wait()
     if not finished:
-        raise RuntimeError(f"{name} is incomplete: every worker exited (see their errors above)")
-    return None if zoo_only else load_report(name)
+        raise RuntimeError(f"{plan} is incomplete: every worker exited (see their errors above)")
 
 
 def _live_status(directory):
-    """The progress the dispatcher of a run's (or zoo's) folder reports, or None if none is answering."""
+    """The progress the dispatcher of a plan's folder reports, or None if none is answering."""
     try:
         url, token = _address(directory)
         with urlopen(f"{url}/status?token={token}", timeout=10) as response:
@@ -211,10 +204,9 @@ def _live_status(directory):
 
 
 def _dispatcher_state(directory):
-    """LSF state (PEND, RUN, DONE, EXIT, ...) of the latest dispatcher job launched from a run's (or
-    zoo's) folder; None after a --local launch, before any launch, or on a computer without LSF."""
-    path = directory / "submissions.json"
-    launches = json.loads(path.read_text()) if path.exists() else []
+    """LSF state (PEND, RUN, DONE, EXIT, ...) of the latest dispatcher job launched from a plan's
+    folder; None after a --local launch, before any launch, or on a computer without LSF."""
+    launches = _submissions(directory)
     if not launches or "dispatcher" not in launches[-1]:
         return None
     try:
@@ -249,93 +241,134 @@ def _show_live(title, live):
           live.get("runs_total"), ", ".join(parts))
 
 
-def status(name):
-    """Not launched, waiting in the LSF queue, running (with a progress bar), done, or stopped. A
-    zoo's name instead of a run's tells whether that zoo is built."""
-    if not (run_dir(name) / "run.json").exists():
-        live = _live_status(zoo_dir(name))
-        if live:
-            _show_live(f"zoo {name}", live)
+def _plan_runs(plan):
+    """A plan's runs in the order its dispatcher serves them, as (run, pilot) pairs: each run of the
+    plan (pilot None), followed by its stage two if it asks for one."""
+    pairs = []
+    for name in load_plan(plan)["runs"]:
+        pairs.append((name, None))
+        if load_run(name)["stage_two"]:
+            pairs.append((stage_two_name(name), name))
+    return pairs
+
+
+def _run_done(name):
+    """Finalized with all its runs: finalize writes verification.json last, and FAILs a run that misses some."""
+    path = run_dir(name) / "report" / "verification.json"
+    return path.exists() and json.loads(path.read_text())["overall"] != "FAIL"
+
+
+def status(plan):
+    """How far a plan is: its dispatcher, if LSF holds it back, then each run done, running (with a
+    progress bar), waiting for its turn or stopped, and the command to go on if it stopped."""
+    directory = plan_dir(plan)
+    live, state = _live_status(directory), _dispatcher_state(directory)
+    alive = live is not None or state not in (None, "DONE", "EXIT")
+    if live is None and state == "PEND":
+        print(f"{plan}: waiting in the LSF queue for the dispatcher to start")
+    elif live is None and state in ("SSUSP", "USUSP", "PSUSP"):
+        print(f"{plan}: the dispatcher is suspended by LSF ({state}); it goes on when LSF resumes it")
+    zoo = load_plan(plan)["zoo"]
+    if live is not None and live["run"] is None:  # building the zoo alone
+        _show_live(f"zoo {zoo}", live)
+        return
+    if live is None and not _zoo_complete(zoo):
+        _show(f"zoo {zoo}", "not built")
+    runs = _plan_runs(plan)
+    for name, _ in runs:
+        if live is not None and live["run"] == name:
+            _show_live(name, live)
         else:
-            _show(f"zoo {name}", "built" if _zoo_complete(name) else "not built")
+            _run_status(name, alive)
+    if not alive and not all(_run_done(name) for name, _ in runs):
+        print(f"to go on: python -m moran_graphs.hpc run {load_plan(plan)['script']} --workers K")
+
+
+def _run_status(name, alive):
+    """A run the plan's dispatcher is not serving right now. alive: the dispatcher will get to it."""
+    if _run_done(name):
+        report = run_dir(name) / "report"
+        _show(name, f"done, verification {json.loads((report / 'verification.json').read_text())['overall']}",
+              None, None, f"report in {report}")
         return
-    live = _live_status(run_dir(name))
-    if live is not None:
-        _show_live(name, live)
-        return
-    if not (run_dir(name) / "submissions.json").exists():
-        _show(name, "not launched yet")
+    if not (run_dir(name) / "run.json").exists():  # a stage two is saved once its pilot is done
+        _show(name, "waiting for its pilot" if alive else "not started")
         return
     run = load_run(name)
     graphs = zoo_dir(run["zoo"]) / "graphs.parquet"
     total = int(cells(run, pd.read_parquet(graphs))["n_runs"].sum()) if graphs.exists() else None
-    verification = run_dir(name) / "report" / "verification.json"
-    state = _dispatcher_state(run_dir(name))
-    results = run_dir(name) / "results.jsonl"
-    # finalize writes verification.json last, so a report newer than the results covers all of them
-    if verification.exists() and results.stat().st_mtime <= verification.stat().st_mtime and state not in ("PEND", "RUN"):
-        overall = json.loads(verification.read_text())["overall"]
-        _show(name, f"done, verification {overall}", total, total, f"report in {verification.parent}")
-        return
-    done = _runs_done(results)
-    unbuilt = () if total else ("its zoo is not built yet",)
-    if state == "PEND":
-        _show(name, "waiting in the LSF queue for the dispatcher to start", done, total, *unbuilt)
-    elif state in ("SSUSP", "USUSP", "PSUSP"):
-        _show(name, f"the dispatcher is suspended by LSF ({state}); it goes on when LSF resumes it", done, total, *unbuilt)
-    elif state == "RUN":
-        _show(name, "writing the report" if done == total else "the dispatcher is starting", done, total, *unbuilt)
-    elif done == total:
-        _show(name, "all runs are in but there is no report", done, total,
-              f"python -m moran_graphs.hpc finalize {name}")
+    done = _runs_done(run_dir(name) / "results.jsonl")
+    if done and done == total:
+        _show(name, "writing the report" if alive else "all runs are in but there is no report", done, total,
+              *(() if alive else (f"python -m moran_graphs.hpc finalize {name}",)))
     else:
-        _show(name, "stopped", done, total, *unbuilt, f"python -m moran_graphs.hpc resume {name} --workers K")
+        _show(name, "waiting for its turn" if alive else ("stopped" if done else "not started"), done, total)
 
 
-def dispatcher(name, local=False, workers_alive=None, zoo_only=False):
-    """Serves a run (or, zoo_only, the building of a zoo) until everything is done, then writes the
-    run's report and returns True. Returns False, leaving the rest to `resume`, once no worker is left:
-    `workers_alive()` turns False (local), or nothing is out and no worker asked for IDLE_LIMIT
-    seconds. An error, in the dispatcher or in a worker's task, stops it with that error."""
-    directory = _job_dir(name, zoo_only)
-    try:
-        state = _Dispatcher(name, zoo_only)
-    except Exception:
-        if not local:
-            _kill_workers(directory)  # they would wait 10 minutes for an address that never comes
-        raise
+def dispatcher(plan, local=False, workers_alive=None, zoo_only=False):
+    """Serves a plan: builds its zoo if needed, then (unless zoo_only) its runs in order, each finalized
+    before the next. A pilot's stage two is saved once the pilot's report exists, and once the stage
+    two is done the pilot's results.jsonl goes: its report, which sized the stage two, stays. Returns
+    True when all is done, False once no worker is left (`workers_alive()` turns False, or nothing is
+    out and no worker asked for IDLE_LIMIT seconds), leaving the rest to the next `run` of the plan.
+    An error, in the dispatcher or in a worker's task, stops it with that error."""
+    directory = plan_dir(plan)
     server = HTTPServer(("127.0.0.1" if local else "0.0.0.0", 0), _Handler)
-    server.state, server.token = state, secrets.token_hex(16)
-    server.timeout = 1  # handle_request returns at least every second, so the loop below keeps checking
+    server.token = secrets.token_hex(16)
+    server.timeout = 1  # handle_request returns at least every second, so the loop in _serve keeps checking
     ip = "127.0.0.1" if local else socket.gethostbyname(socket.gethostname())
     _write_json(directory / "dispatcher.json", {"ip": ip, "port": server.server_address[1], "token": server.token,
                                                 "host": socket.gethostname(), "pid": os.getpid()})
-    _log(f"dispatcher of {name} at {ip}:{server.server_address[1]}: {json.dumps(state.status())}")
-    last_log = time.time()
+    _log(f"dispatcher of {plan} at {ip}:{server.server_address[1]}")
     try:
-        while not state.complete():
-            server.handle_request()
-            state.expire()
-            state.advance()
-            if state.error:
-                raise RuntimeError(state.error)
-            if state.complete():
-                break
-            idle = not state.in_flight and time.time() - state.last_request > IDLE_LIMIT
-            if idle or (workers_alive is not None and not workers_alive()):
-                _log(f"no workers left, {name} is incomplete: {json.dumps(state.status())}; continue with resume")
-                return False
-            if time.time() - last_log > 60:
-                _log(json.dumps(state.status()))
-                last_log = time.time()
+        if zoo_only:
+            return _serve(server, _Dispatcher(plan), workers_alive)
+        runs = _plan_runs(plan)
+        todo = [name for name, _ in runs if not _run_done(name)]
+        for name, pilot in runs:
+            if name in todo:
+                if pilot:  # n from the pilot's report; saved already if the plan was launched before
+                    pilot_run = load_run(pilot)
+                    save_run(stage_two_run(pilot_run, load_report(pilot)["results"], name,
+                                           pilot_run["seed"] + STAGE_TWO_SEED_OFFSET))
+                # the run's own record of who served it and with which code (print_run, print_run_report)
+                _record_submission(run_dir(name), {**_submissions(directory)[-1], "time": time.time(), "plan": plan})
+                if not _serve(server, _Dispatcher(plan, name, last=name == todo[-1]), workers_alive):
+                    return False
+                if finalize(name):
+                    raise RuntimeError(f"{name} FAILed its verification: see {run_dir(name) / 'report'}")
+            if pilot:
+                (run_dir(pilot) / "results.jsonl").unlink(missing_ok=True)
+        return True
     finally:
         server.server_close()
         (directory / "dispatcher.json").unlink(missing_ok=True)
         if not local:
             _kill_workers(directory)
-    _log(f"{name} complete: {json.dumps(state.status())}")
-    if not zoo_only:
-        finalize(name)
+
+
+def _serve(server, state, workers_alive=None):
+    """Answers workers with `state`'s tasks until it is complete (True) or no worker is left (False)."""
+    server.state = state
+    title = state.run["name"] if state.run else f"zoo {state.zoo['name']}"
+    _log(f"{title}: {json.dumps(state.status())}")
+    last_log = time.time()
+    while not state.complete():
+        server.handle_request()
+        state.expire()
+        state.advance()
+        if state.error:
+            raise RuntimeError(state.error)
+        if state.complete():
+            break
+        idle = not state.in_flight and time.time() - state.last_request > IDLE_LIMIT
+        if idle or (workers_alive is not None and not workers_alive()):
+            _log(f"no workers left, {title} is incomplete: {json.dumps(state.status())}; run the plan again to go on")
+            return False
+        if time.time() - last_log > 60:
+            _log(json.dumps(state.status()))
+            last_log = time.time()
+    _log(f"{title} complete: {json.dumps(state.status())}")
     return True
 
 
@@ -371,18 +404,19 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 class _Dispatcher:
-    """What the dispatcher knows. While its zoo is incomplete: the zoo tasks to hand out (graph
-    attempts, then each graph's properties), the candidates and property rows received so far. For a
-    run, once the graphs exist, per cell: the run ranges not yet handed out (todo), and the runs done
-    with the seconds they took (for block sizes). Plus every task out (in_flight)."""
+    """What the dispatcher knows while it serves one run of a plan (or only builds the plan's zoo).
+    While the zoo is incomplete: the zoo tasks to hand out (graph attempts, then each graph's
+    properties), the candidates and property rows received so far. For the run, once the graphs exist,
+    per cell: the run ranges not yet handed out (todo), and the runs done with the seconds they took
+    (for block sizes). Plus every task out (in_flight)."""
 
-    def __init__(self, name, zoo_only=False):
-        self.run = None if zoo_only else load_run(name)
-        self.zoo = load_zoo(name if zoo_only else self.run["zoo"])
+    def __init__(self, plan, run=None, last=True):
+        self.run = load_run(run) if run else None
+        self.zoo = load_zoo(load_plan(plan)["zoo"])
         self.zoo_path = zoo_dir(self.zoo["name"])
+        self.last = last  # no run of the plan comes after: idle workers may stop
         # every task
         self.in_flight = {}  # task id -> {"task", "worker", "deadline"}, and "cell" for a block
-        self.next_id = 0
         self.worker_cell = {}
         self.waiting = set()
         self.last_seen = {}
@@ -404,7 +438,7 @@ class _Dispatcher:
         self.runs_done = self.seconds = self.last_size = None
         self.unstarted = []
         if not self.zoo_complete:
-            _claim_zoo(self.zoo["name"], f"zoo {name}" if zoo_only else name)
+            _claim_zoo(self.zoo["name"], plan)
         if self.building_graphs:
             for recipe_idx in recipes:
                 self._add_attempts(recipe_idx)
@@ -511,7 +545,8 @@ class _Dispatcher:
     def answer(self, message):
         """A worker's request: record its finished task, then give it the next one (zoo tasks first,
         then blocks), or tell it to wait or to stop. While the graphs are being built every worker
-        waits, since blocks come after them; later only a few do, in case a task goes out again."""
+        waits, since blocks come after them, and so does every worker when another run comes after this
+        one; otherwise only a few do, in case a task goes out again."""
         worker = message["worker"]
         self.last_request = self.last_seen[worker] = time.time()
         if message.get("result"):
@@ -526,7 +561,8 @@ class _Dispatcher:
         if task is not None:
             self.waiting.discard(worker)
             return {"task": task}
-        if self.building_graphs or (self.in_flight and (worker in self.waiting or len(self.waiting) < RESERVE_WORKERS)):
+        if (self.building_graphs or not self.last
+                or (self.in_flight and (worker in self.waiting or len(self.waiting) < RESERVE_WORKERS))):
             self.waiting.add(worker)
             return {"wait": WAIT_SECONDS}
         self.waiting.discard(worker)
@@ -571,10 +607,9 @@ class _Dispatcher:
 
     def _next_task(self, worker):
         if self.zoo_tasks:
-            task = {**self.zoo_tasks.pop(), "id": self.next_id}
+            task = {**self.zoo_tasks.pop(), "id": _task_id()}
             deadline = time.time() + MIN_DEADLINE * 2 ** task.get("expired", 0)
-            self.in_flight[self.next_id] = {"task": task, "worker": worker, "deadline": deadline}
-            self.next_id += 1
+            self.in_flight[task["id"]] = {"task": task, "worker": worker, "deadline": deadline}
             return task
         cell = self._choose(worker) if self.cells is not None else None
         return None if cell is None else self._issue(cell, worker)
@@ -617,18 +652,17 @@ class _Dispatcher:
             del self.todo[cell]
         self.last_size[cell] = max(self.last_size[cell], stop - start)
         row = self.cell_rows[cell]
-        block = {"id": self.next_id, "kind": "block", "zoo": self.zoo["name"], "graph_idx": int(row["graph_idx"]),
+        block = {"id": _task_id(), "kind": "block", "zoo": self.zoo["name"], "graph_idx": int(row["graph_idx"]),
                  "n_nodes": int(row["n_nodes"]), "r": float(row["r"]), "cell_seed": int(row["seed"]),
                  "start": start, "stop": stop, **self.block_settings}
-        self.in_flight[self.next_id] = {"task": block, "cell": cell, "worker": worker,
-                                        "deadline": time.time() + max(MIN_DEADLINE, 10 * expected)}
-        self.next_id += 1
+        self.in_flight[block["id"]] = {"task": block, "cell": cell, "worker": worker,
+                                       "deadline": time.time() + max(MIN_DEADLINE, 10 * expected)}
         self.worker_cell[worker] = cell
         return block
 
     def status(self):
         now = time.time()
-        status = {"graphs_left": self.graphs_left if self.building_graphs else 0,
+        status = {"run": self.run and self.run["name"], "graphs_left": self.graphs_left if self.building_graphs else 0,
                   "properties_left": self.properties_left, "tasks_out": len(self.in_flight),
                   "workers_last_minute": sum(now - seen < 60 for seen in self.last_seen.values()),
                   "elapsed_seconds": round(now - self.started)}
@@ -637,6 +671,12 @@ class _Dispatcher:
                           cells_done=int((self.runs_done == self.cells["n_runs"].to_numpy()).sum()),
                           cells_total=len(self.cells))
         return status
+
+
+def _task_id():
+    """Random, so unique across the runs of a plan: a late answer to a task of an earlier run must
+    not match a task of this one."""
+    return secrets.token_hex(8)
 
 
 def _blocks(path):
@@ -688,8 +728,8 @@ def _runs_done(path):
 
 
 def _address(directory, wait=0):
-    """The URL and token of the dispatcher of a run's (or zoo's) folder, waiting up to `wait` seconds
-    for it to start."""
+    """The URL and token of the dispatcher of a plan's folder, waiting up to `wait` seconds for it to
+    start."""
     path = directory / "dispatcher.json"
     give_up = time.time() + wait
     while not path.exists() and time.time() < give_up:
@@ -699,10 +739,11 @@ def _address(directory, wait=0):
 
 
 def _ask(url, message):
-    """POSTs a message to the dispatcher and returns its answer. Retries for 5 minutes (a busy or
-    restarting dispatcher), then returns None."""
+    """POSTs a message to the dispatcher and returns its answer. Retries for 10 minutes (a busy or
+    restarting dispatcher, or one writing a run's report before the plan's next run: 2 min for a
+    900 MB results.jsonl), then returns None."""
     body = json.dumps(message).encode()
-    give_up = time.time() + 300
+    give_up = time.time() + 600
     while True:
         try:
             request = Request(f"{url}/work", data=body, headers={"Content-Type": "application/json"})
@@ -714,10 +755,10 @@ def _ask(url, message):
             time.sleep(5)
 
 
-def worker(name, zoo_only=False):
-    """Asks the dispatcher for tasks and does them until it says stop: a graph attempt, a graph's
+def worker(plan):
+    """Asks the plan's dispatcher for tasks and does them until it says stop: a graph attempt, a graph's
     properties, or a block of runs. Returns 1 if the dispatcher stopped answering."""
-    url, token = _address(_job_dir(name, zoo_only), wait=600)
+    url, token = _address(plan_dir(plan), wait=600)
     me = f"{os.environ.get('LSB_JOBID', 'local')}.{os.environ.get('LSB_JOBINDEX', os.getpid())}"
     host = socket.gethostname()
     graph_idx = W = result = None
@@ -837,6 +878,8 @@ def finalize(name):
     table = cells(run, graphs)
     graph_idx, r_value = table["graph_idx"].to_numpy(), table["r"].to_numpy()
     path = run_dir(name) / "results.jsonl"
+    if not path.exists():  # a pilot's goes once its stage two is done: its report stays as it was
+        raise FileNotFoundError(f"{path} does not exist: nothing to finalize")
     partial = _partial_last_line(path)
     totals, hists, extremes, ranges, blocks = _sum_blocks(_blocks(path))
     by_cell = defaultdict(lambda: [0] * 5)  # (cell, outcome), summed over start nodes
@@ -907,7 +950,7 @@ def finalize(name):
     n_censored = sum(by_cell[cell, CENSORED][0] for cell in range(len(table)))
     checks = [
         _check(not bad, "runs", f"every cell has exactly its runs, each once ({n_runs.sum():,} runs)",
-               f"{len(bad)} of {len(table)} cells miss runs or have some twice (first: {bad[:5]}): resume the run"),
+               f"{len(bad)} of {len(table)} cells miss runs or have some twice (first: {bad[:5]}): run its plan again"),
         _check(not n_censored, "censored", "no run hit max_steps",
                f"{n_censored:,} runs hit max_steps={run['max_steps']:,} (censored, not extinct): those cells' "
                "mean times are biased low", level="WARN"),
@@ -915,11 +958,11 @@ def finalize(name):
                "results.jsonl ends with half a line (a crash during a write); it was left out", level="WARN"),
     ]
     overall = next((level for level in ("FAIL", "WARN") if any(c["status"] == level for c in checks)), "OK")
-    _write_json(report / "verification.json", {"overall": overall, "checks": checks})
+    _write_json(report / "speed.json", _speed(blocks))
+    _write_json(report / "verification.json", {"overall": overall, "checks": checks})  # last: the report is whole
     text = [f"VERIFICATION {name}: {overall}"] + [f"[{c['status']:<4}] {c['check']:<9} {c['message']}" for c in checks]
     (report / "verification.txt").write_text("\n".join(text) + "\n")
     print("\n".join(text), flush=True)
-    _write_json(report / "speed.json", _speed(blocks))
     return int(overall == "FAIL")
 
 
@@ -948,35 +991,31 @@ def load_report(name):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("zoo", "run", "resume"):
+    for command in ("run", "zoo"):
         p = commands.add_parser(command)
-        p.add_argument("name")
+        p.add_argument("plan", help="the plan script, e.g. plans/2026-11-24-fish-factorial-sweep.py")
         p.add_argument("--workers", type=int, required=True)
         p.add_argument("--local", action="store_true", help="run here instead of submitting LSF jobs")
         p.add_argument("--queue", default="gsla-cpu")
         p.add_argument("--memory-mb", type=int, default=WORKER_MEMORY_MB, help="per worker")
-    for command in ("status", "finalize"):
-        commands.add_parser(command).add_argument("name")
-    for command in ("dispatcher", "worker"):  # what the LSF jobs run
-        p = commands.add_parser(command)
-        p.add_argument("name")
-        p.add_argument("--zoo", action="store_true", help="the name is a zoo to build, not a run")
+    commands.add_parser("status").add_argument("plan", help="the plan's name, or its script")
+    commands.add_parser("finalize").add_argument("run")
+    p = commands.add_parser("dispatcher")  # what the LSF jobs run
+    p.add_argument("plan")
+    p.add_argument("--zoo", action="store_true", help="only build the plan's zoo")
+    commands.add_parser("worker").add_argument("plan")
     args = parser.parse_args()
-    if args.command == "zoo":
-        submit_zoo(args.name, args.workers, args.local, args.queue, args.memory_mb)
-    elif args.command == "run":
-        submit_run(args.name, args.workers, args.local, args.queue, args.memory_mb)
-    elif args.command == "resume":
-        resume(args.name, args.workers, args.local, args.queue, args.memory_mb)
+    if args.command in ("run", "zoo"):
+        submit(args.plan, args.workers, args.local, args.queue, args.memory_mb, zoo_only=args.command == "zoo")
     elif args.command == "status":
-        status(args.name)
+        status(Path(args.plan).stem)
     elif args.command == "finalize":
-        sys.exit(finalize(args.name))
+        sys.exit(finalize(args.run))
     elif args.command == "dispatcher":
-        sys.exit(0 if dispatcher(args.name, zoo_only=args.zoo) else 1)
+        sys.exit(0 if dispatcher(args.plan, zoo_only=args.zoo) else 1)
     elif args.command == "worker":
         try:
-            sys.exit(worker(args.name, args.zoo))
+            sys.exit(worker(args.plan))
         except KeyboardInterrupt:  # the bkill of the array once the dispatcher is done: no traceback
             sys.exit(130)
 

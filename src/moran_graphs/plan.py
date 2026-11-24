@@ -3,6 +3,7 @@
 import inspect
 import json
 import os
+import runpy
 from collections import Counter
 from functools import lru_cache
 from pathlib import Path
@@ -19,6 +20,7 @@ MAX_SEED_REDRAWS = 100
 NOT_FACTORIES = {"sample_random_graphs"}  # a classmethod, but it returns a list
 Z95 = 1.96
 HALF_WIDTH_TARGET = 0.02  # 95% relative CI half-width that stage two sizes n for
+STAGE_TWO_SEED_OFFSET = 100  # a stage two's seed is its pilot's + 100
 UPDATE_RULES = ("Bd", "dB")
 DATA_ROOT = Path(os.environ.get("MORAN_GRAPHS_DATA", "/home/labs/pilpel/matanyaw/moran-graphs-data"))
 
@@ -45,6 +47,10 @@ def zoo_dir(name):
 
 def run_dir(name):
     return DATA_ROOT / "runs" / name
+
+
+def plan_dir(name):
+    return DATA_ROOT / "plans" / name
 
 
 def recipe(factory, count=1, up_to=False, random_matches=0, **kwargs):
@@ -106,7 +112,12 @@ def write_atomic(path, write):
 
 
 def _save_frozen(path, value):
-    """Writes a zoo.json or run.json, refusing to overwrite: a change needs a new name."""
+    """Writes a zoo.json or run.json. Saving the same again does nothing, so a plan can be launched again;
+    a change raises: it needs a new name."""
+    if path.exists():
+        if json.loads(path.read_text()) != json.loads(json.dumps(value)):
+            raise FileExistsError(f"{path} is saved already and differs: a change needs a new name")
+        return path
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("x") as file:
         json.dump(value, file, indent=2)
@@ -294,7 +305,9 @@ def compute_zoo_properties(name):
 
 
 def make_run(name, zoo, r_values, n, seed, update_rule="Bd", engine="rust", max_steps=10**10,
-             description=""):
+             description="", stage_two=False):
+    """stage_two makes this run a pilot: once it is done, the plan's dispatcher saves and runs its stage
+    two (stage_two_run)."""
     if update_rule not in UPDATE_RULES:
         raise ValueError(f"unknown update_rule {update_rule!r}, available: {', '.join(UPDATE_RULES)}")
     if engine not in ENGINES:
@@ -318,9 +331,11 @@ def make_run(name, zoo, r_values, n, seed, update_rule="Bd", engine="rust", max_
         n = [[str(h), float(r), int(k)] for h, r, k in n]
         if any(k < 1 or k >= 2**32 or r <= 0 for _, r, k in n):
             raise ValueError("stage-two cells need positive r and n in [1, 2**32)")
+        if stage_two:
+            raise ValueError("a pilot (stage_two=True) has one n for every cell")
     return {"name": name, "description": description, "zoo": zoo, "r_values": r_values,
             "n": n, "update_rule": update_rule, "engine": engine, "seed": int(seed),
-            "max_steps": int(max_steps)}
+            "max_steps": int(max_steps), "stage_two": bool(stage_two)}
 
 
 def save_run(run):
@@ -329,6 +344,37 @@ def save_run(run):
 
 def load_run(name):
     return json.loads((run_dir(name) / "run.json").read_text())
+
+
+def stage_two_name(pilot_name):
+    return f"{pilot_name}-stage-two"
+
+
+def save_plan(path):
+    """Runs a plan script, which defines `zoo` (make_zoo, or load_zoo for a saved one) and `runs`
+    (make_run on that zoo), and saves them with <data>/plans/<script name>/plan.json: the runs in the
+    order the plan's dispatcher serves them, and the script's path. Returns the plan."""
+    script = runpy.run_path(str(path))
+    if not {"zoo", "runs"} <= script.keys():
+        raise ValueError(f"{path} must define `zoo` and `runs`")
+    zoo, runs = script["zoo"], script["runs"]
+    if any(run["zoo"] != zoo["name"] for run in runs):
+        raise ValueError(f"every run of {path} must be on its zoo {zoo['name']}")
+    # stage twos included: two runs with one seed on one zoo would draw the same random numbers
+    seeds = [run["seed"] for run in runs] + [run["seed"] + STAGE_TWO_SEED_OFFSET for run in runs if run["stage_two"]]
+    if len(set(seeds)) < len(seeds):
+        raise ValueError(f"two runs of {path} share a seed (a stage two's is its pilot's + {STAGE_TWO_SEED_OFFSET})")
+    save_zoo(zoo)
+    for run in runs:
+        save_run(run)
+    plan = {"name": Path(path).stem, "script": str(Path(path).resolve()), "zoo": zoo["name"],
+            "runs": [run["name"] for run in runs]}
+    write_atomic(plan_dir(plan["name"]) / "plan.json", lambda tmp: tmp.write_text(json.dumps(plan, indent=2) + "\n"))
+    return plan
+
+
+def load_plan(name):
+    return json.loads((plan_dir(name) / "plan.json").read_text())
 
 
 def cell_seed(run_seed, graph_hash, r):

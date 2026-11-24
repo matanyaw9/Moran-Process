@@ -29,8 +29,9 @@ def test_frozen_files_and_graph_readers(tmp_path, monkeypatch):
     ]
     zoo = plan.make_zoo("tiny", recipes, seed=12)
     plan.save_zoo(zoo)
+    plan.save_zoo(zoo)  # the same again: no change
     with pytest.raises(FileExistsError):
-        plan.save_zoo(zoo)
+        plan.save_zoo({**zoo, "seed": 13})
     built = plan.build_zoo(zoo)
     plan.write_zoo_graphs("tiny", built)
     metadata = pd.read_parquet(plan.zoo_dir("tiny") / "graphs.parquet")
@@ -74,8 +75,9 @@ def test_run_is_frozen(tmp_path, monkeypatch):
     monkeypatch.setattr(plan, "DATA_ROOT", tmp_path)
     run = plan.make_run("run", "tiny", [1.1], 10, 3)
     plan.save_run(run)
+    plan.save_run(run)  # the same again: no change
     with pytest.raises(FileExistsError):
-        plan.save_run(run)
+        plan.save_run({**run, "n": 20})
 
 
 def test_make_run_refuses_what_cannot_run():
@@ -88,6 +90,8 @@ def test_make_run_refuses_what_cannot_run():
         plan.make_run("x", "zoo", [1.1, 1.1], 10, seed=1)
     with pytest.raises(ValueError, match="max_steps"):
         plan.make_run("x", "zoo", [1.1], 10, seed=1, max_steps=0)
+    with pytest.raises(ValueError, match="pilot"):
+        plan.make_run("x", "zoo", [1.1], [["a" * 64, 1.1, 10]], seed=1, stage_two=True)
 
 
 @pytest.mark.parametrize("n_nodes, n_edges", [(4, 4), (5, 6)])  # one cycle; a component of a bigger graph
