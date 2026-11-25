@@ -335,7 +335,9 @@ def versus_random(results, directed):
     if not types:
         raise ValueError(f"no {kind} graph type has random graphs of its N and E")
 
-    fig, axes = plt.subplots(len(types), 4, figsize=(22, 4.6 * len(types)), squeeze=False, layout="constrained")
+    # one x axis for the figure and one y axis per column, so the types compare at a glance
+    fig, axes = plt.subplots(len(types), 4, figsize=(22, 4.6 * len(types)), squeeze=False, sharex=True,
+                             sharey="col", layout="constrained")
     for (category, part), (ax_prob, ax_prob_ratio, ax_time, ax_time_ratio) in zip(types, axes):
         n = part["n_nodes"]
         color = COLORS[category]
