@@ -217,28 +217,28 @@ def _dispatcher_state(directory):
     return out.stdout.strip() or None
 
 
-def _show(title, state, done=None, total=None, *details):
-    """The status layout: a title line, a bar of the runs done (if the total is known), then details."""
-    print(f"{title}   {state}")
-    if total:
-        filled = 30 * done // total
-        print(f"[{'#' * filled}{'.' * (30 - filled)}] {done / total:6.1%}   {done:,} of {total:,} runs")
-    for line in details:
-        print(line)
+def _bar(done, total, width=30):
+    """A progress bar drawn in eighths of a character, then the percentage."""
+    fraction = done / total if total else 0
+    eighths = int(width * 8 * fraction)
+    bar = "█" * (eighths // 8) + ("", "▏", "▎", "▍", "▌", "▋", "▊", "▉")[eighths % 8]
+    return f"{bar:░<{width}} {fraction:6.1%}"
 
 
-def _show_live(title, live):
-    """A live dispatcher's status."""
-    parts = []
-    if "runs_total" in live:
-        parts.append(f"{live['cells_done']:,} of {live['cells_total']:,} cells done")
-    if live["graphs_left"]:
-        parts.append(f"building the zoo, {live['graphs_left']:,} graph attempts left")
-    if live["properties_left"]:
-        parts.append(f"{live['properties_left']:,} graphs' properties left")
-    parts.append(f"{live['workers_last_minute']} workers")
-    _show(title, f"running, {live['elapsed_seconds'] / 60:.0f} min elapsed", live.get("runs_done"),
-          live.get("runs_total"), ", ".join(parts))
+def _count(n):
+    """12,345,678 as 12.3M, so a step fits on one line."""
+    for size, unit in ((1e9, "B"), (1e6, "M"), (1e3, "k")):
+        if n >= size:
+            return f"{n / size:.1f}{unit}"
+    return f"{n:,}"
+
+
+def _duration(seconds):
+    minutes = int(seconds) // 60
+    if minutes < 60:
+        return f"{minutes} min" if minutes else f"{int(seconds)} s"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours} h {minutes:02d} min" if hours < 48 else f"{hours // 24} d {hours % 24} h"
 
 
 def _plan_runs(plan):
@@ -259,50 +259,85 @@ def _run_done(name):
 
 
 def status(plan):
-    """How far a plan is: its dispatcher, if LSF holds it back, then each run done, running (with a
-    progress bar), waiting for its turn or stopped, and the command to go on if it stopped."""
+    """A plan's road map, made to be watched (`watch python -m moran_graphs.hpc status <plan>`): what its
+    dispatcher is doing, then one step per two lines, the zoo and each run in the order they are served,
+    marked ✓ done, ▶ in progress, · to come, ■ stopped or ✗ failed."""
     directory = plan_dir(plan)
     live, state = _live_status(directory), _dispatcher_state(directory)
     alive = live is not None or state not in (None, "DONE", "EXIT")
-    if live is None and state == "PEND":
-        print(f"{plan}: waiting in the LSF queue for the dispatcher to start")
-    elif live is None and state in ("SSUSP", "USUSP", "PSUSP"):
-        print(f"{plan}: the dispatcher is suspended by LSF ({state}); it goes on when LSF resumes it")
     zoo = load_plan(plan)["zoo"]
-    if live is not None and live["run"] is None:  # building the zoo alone
-        _show_live(f"zoo {zoo}", live)
-        return
-    if live is None and not _zoo_complete(zoo):
-        _show(f"zoo {zoo}", "not built")
-    runs = _plan_runs(plan)
-    for name, _ in runs:
-        if live is not None and live["run"] == name:
-            _show_live(name, live)
-        else:
-            _run_status(name, alive)
-    if not alive and not all(_run_done(name) for name, _ in runs):
-        print(f"to go on: python -m moran_graphs.hpc run {load_plan(plan)['script']} --workers K")
+    steps = [("zoo", zoo, *_zoo_step(zoo, live))]
+    for name, pilot in _plan_runs(plan):
+        role = "stage two" if pilot else "pilot" if load_run(name)["stage_two"] else "run"
+        steps.append((f"{load_run(pilot or name)['update_rule']} {role}", name, *_run_step(name, live, alive)))
+    n_done = sum(step[2] == "✓" for step in steps)
+    print(f"{plan}   {_dispatcher_line(directory, live, state, n_done == len(steps))}\n")
+    for number, (title, name, mark, detail) in enumerate(steps, 1):
+        print(f" {mark} {number}/{len(steps)}  {title:<13} {name}")
+        print(f"        {detail}")
+    print(f"\n {n_done} of {len(steps)} steps done")
+    if not alive and n_done < len(steps):
+        print(f" to go on: python -m moran_graphs.hpc run {load_plan(plan)['script']} --workers K")
 
 
-def _run_status(name, alive):
-    """A run the plan's dispatcher is not serving right now. alive: the dispatcher will get to it."""
-    if _run_done(name):
-        report = run_dir(name) / "report"
-        _show(name, f"done, verification {json.loads((report / 'verification.json').read_text())['overall']}",
-              None, None, f"report in {report}")
-        return
+def _dispatcher_line(directory, live, state, all_done):
+    launches = _submissions(directory)
+    if not launches:
+        return "not launched"
+    launched = f"launched {_duration(time.time() - launches[-1]['time'])} ago"
+    if live is not None:  # every busy worker has one task out
+        return f"running · {live['tasks_out']} of {launches[-1]['n_workers']} workers busy · {launched}"
+    if state == "PEND":
+        return f"waiting in the LSF queue · {launched}"
+    if state in ("SSUSP", "USUSP", "PSUSP"):
+        return f"suspended by LSF ({state}), goes on when LSF resumes it · {launched}"
+    if state not in (None, "DONE", "EXIT"):
+        return f"busy, starting a run or writing a report · {launched}"
+    return f"{'done' if all_done else 'stopped'} · {launched}"
+
+
+def _zoo_step(zoo, live):
+    """(mark, detail) of the zoo: built, or how far its building is (graph attempts, then each graph's properties)."""
+    if _zoo_complete(zoo):
+        n_graphs = len(pd.read_parquet(zoo_dir(zoo) / "graphs.parquet", columns=["graph_idx"]))
+        return "✓", f"{_bar(1, 1)}   {n_graphs:,} graphs with their properties"
+    if live is None:
+        return "·", "not built yet"
+    if live["properties_left"]:
+        done, total = live["properties_done"], live["properties_done"] + live["properties_left"]
+        return "▶", f"{_bar(done, total)}   properties of {done:,} of {total:,} graphs"
+    done, total = live["graph_attempts"] - live["graphs_left"], live["graph_attempts"]
+    return "▶", f"{_bar(done, total)}   {done:,} of {total:,} graph attempts built"
+
+
+def _run_step(name, live, alive):
+    """(mark, detail) of one run. alive: the plan's dispatcher will get to it."""
+    if live is not None and live["run"] == name and "runs_total" in live:
+        done, total = live["runs_done"], live["runs_total"]
+        return "▶", (f"{_bar(done, total)}   {_count(done)} of {_count(total)} runs · {live['cells_done']:,} of "
+                     f"{live['cells_total']:,} cells · {_duration(live['elapsed_seconds'])} so far")
     if not (run_dir(name) / "run.json").exists():  # a stage two is saved once its pilot is done
-        _show(name, "waiting for its pilot" if alive else "not started")
-        return
+        return "·", "after its pilot"
+    report = run_dir(name) / "report"
+    if (report / "verification.json").exists():
+        overall = json.loads((report / "verification.json").read_text())["overall"]
+        if overall == "FAIL":
+            return "✗", f"verification FAIL, see {report / 'verification.txt'}"
+        speed = json.loads((report / "speed.json").read_text())
+        n_runs = int(pd.read_parquet(report / "results.parquet", columns=["n"])["n"].sum())
+        return "✓", (f"{_bar(1, 1)}   {_count(n_runs)} runs · verification {overall} · took "
+                     f"{_duration(speed['wall_hours'] * 3600)}, {speed['cpu_hours']:,.1f} CPU h")
     run = load_run(name)
     graphs = zoo_dir(run["zoo"]) / "graphs.parquet"
     total = int(cells(run, pd.read_parquet(graphs))["n_runs"].sum()) if graphs.exists() else None
     done = _runs_done(run_dir(name) / "results.jsonl")
-    if done and done == total:
-        _show(name, "writing the report" if alive else "all runs are in but there is no report", done, total,
-              *(() if alive else (f"python -m moran_graphs.hpc finalize {name}",)))
-    else:
-        _show(name, "waiting for its turn" if alive else ("stopped" if done else "not started"), done, total)
+    if not done:
+        return "·", ("to come" if alive else "not started") + (f" · {_count(total)} runs" if total else "")
+    if done == total:
+        return ("▶", "all runs in, writing the report") if alive else (
+            "■", f"all runs in but no report: python -m moran_graphs.hpc finalize {name}")
+    return ("·" if alive else "■"), (f"{_bar(done, total)}   {_count(done)} of {_count(total)} runs · "
+                                     f"{'goes on in its turn' if alive else 'stopped'}")
 
 
 def dispatcher(plan, local=False, workers_alive=None, zoo_only=False):
@@ -663,7 +698,8 @@ class _Dispatcher:
     def status(self):
         now = time.time()
         status = {"run": self.run and self.run["name"], "graphs_left": self.graphs_left if self.building_graphs else 0,
-                  "properties_left": self.properties_left, "tasks_out": len(self.in_flight),
+                  "graph_attempts": sum(self.asked), "properties_left": self.properties_left,
+                  "properties_done": len(self.property_rows), "tasks_out": len(self.in_flight),
                   "workers_last_minute": sum(now - seen < 60 for seen in self.last_seen.values()),
                   "elapsed_seconds": round(now - self.started)}
         if self.cells is not None:

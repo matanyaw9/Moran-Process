@@ -82,7 +82,9 @@ def test_a_plan_runs_in_one_launch_and_goes_on_where_it_stopped(tmp_path, monkey
     capsys.readouterr()
     hpc.status("one")
     out = capsys.readouterr().out
-    assert out.startswith("tiny-run   done, verification ") and "\ntiny-run-dB   done, verification " in out
+    assert out.startswith("one   done · launched ")
+    assert " ✓ 2/3  Bd run        tiny-run\n" in out and " ✓ 3/3  dB run        tiny-run-dB\n" in out
+    assert "verification OK" in out and "\n 3 of 3 steps done\n" in out
 
     # the dB run stopped half way, before its report: launching the plan again finishes it alone
     db_report = hpc.load_report("tiny-run-dB")
@@ -92,7 +94,8 @@ def test_a_plan_runs_in_one_launch_and_goes_on_where_it_stopped(tmp_path, monkey
     shutil.rmtree(plan.run_dir("tiny-run-dB") / "report")
     hpc.status("one")
     out = capsys.readouterr().out
-    assert "tiny-run-dB   stopped\n" in out and f"to go on: python -m moran_graphs.hpc run {path.resolve()}" in out
+    assert out.startswith("one   stopped · launched ") and " ■ 3/3  dB run " in out and " runs · stopped\n" in out
+    assert f" to go on: python -m moran_graphs.hpc run {path.resolve()} --workers K" in out
     hpc.submit(path, workers=3, local=True)
     assert len(json.loads((plan.run_dir("tiny-run") / "submissions.json").read_text())) == 1  # done: not served again
     resumed = hpc.load_report("tiny-run-dB")
