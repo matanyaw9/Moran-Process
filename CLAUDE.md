@@ -54,6 +54,7 @@ Data lives outside the repo (path from config), never inside it.
   it came from, `plots.stamp(fig, results)` (small grey text, bottom right; top right in
   plotly). The figure functions in `plots.py` stamp themselves; a notebook cell that builds its
   own figure ends with `stamp(fig, df)`. Graph drawings that come from no run get none.
+  Figures made by `notebooks/paper_figures.py` are the exception: they carry no stamp; the notebook and the PDF metadata name the runs.
 
 ## Correctness checklist (highest priority in review)
 - **Statistics**: fixation probability and mean fixation time must match the archived v1 engine within Monte Carlo
@@ -75,6 +76,7 @@ Data lives outside the repo (path from config), never inside it.
 - Never change `src/` (edit, checkout, merge, stash) while `bjobs` shows a batch: the
   package is an editable install, so every job that has not started yet imports the
   working tree as it is at its start. Work on other branches in a `git worktree`.
+  Exception: editing `plots.py` (or a notebook) is fine, because no job imports either.
 
 ## Style rules
 - Keep it simple. Flag over-engineering: unneeded classes, config layers, compatibility

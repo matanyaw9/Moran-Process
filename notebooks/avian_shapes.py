@@ -1,6 +1,6 @@
 import marimo
 
-__generated_with = "0.25.2"
+__generated_with = "0.26.0"
 app = marimo.App(width="medium")
 
 
@@ -17,8 +17,25 @@ def _():
     from moran_graphs import theory
     from moran_graphs.plots import COLORS, LABELS, RATIO_ERROR_NOTE, heatmap, lines, load, stamp, time_violins
     from moran_graphs.PopulationGraph import PopulationGraph
-    return (COLORS, LABELS, PopulationGraph, RATIO_ERROR_NOTE, heatmap, json, lines, load, mo, np, nx, pd, plt,
-            stamp, theory, time_violins)
+
+    return (
+        COLORS,
+        LABELS,
+        PopulationGraph,
+        RATIO_ERROR_NOTE,
+        heatmap,
+        json,
+        lines,
+        load,
+        mo,
+        np,
+        nx,
+        pd,
+        plt,
+        stamp,
+        theory,
+        time_violins,
+    )
 
 
 @app.cell
@@ -40,7 +57,6 @@ def _(mo):
     independent cycles: n = 1 is the cycle C_N, and l = 1 joins every parabronchus straight to
     both air sacs, a double hub.
     """)
-    return
 
 
 @app.cell
@@ -53,7 +69,6 @@ def _(COLORS, PopulationGraph, nx, plt):
                 node_color=COLORS["Avian lung"])
         _ax.set_title(f"n = {_n}, l = {_l}", fontsize=9)
     _fig
-    return
 
 
 @app.cell
@@ -65,7 +80,6 @@ def _(mo):
     (one run at a time: `load` refuses to mix Bd and dB runs). Each figure is a list of rows of
     panels, `(column, title, scale)`; any column listed under Load can go in a panel.
     """)
-    return
 
 
 @app.cell
@@ -100,7 +114,7 @@ def _(LABELS, run_choice):
          ("mean_fixation_time_over_undirected", "mean fixation time, directed / undirected", "log"),
          ("mean_fixation_time_over_random", f"{LABELS['mean_fixation_time_over_random']}, directed", "log")],
     ]
-    return RUNS, BY, DIRECTED_PANELS, R_VALUES, UNDIRECTED_PANELS, X
+    return BY, DIRECTED_PANELS, RUNS, R_VALUES, UNDIRECTED_PANELS, X
 
 
 @app.cell
@@ -127,7 +141,6 @@ def _(mo):
 
     `_lo`/`_hi` give error bars in the line plots, `_stands_out` bold cells in the heatmaps.
     """)
-    return
 
 
 @app.cell
@@ -181,13 +194,11 @@ def _(mo):
     mean; the numbers at the bottom are the median CV. Where several graphs share a type and N,
     their runs are pooled, so the left half also includes differences between shapes.
     """)
-    return
 
 
 @app.cell
 def _(hists, mo, results, time_violins):
     mo.vstack([time_violins(results, hists, _r) for _r in sorted(results["r"].unique())])
-    return
 
 
 @app.cell
@@ -201,7 +212,6 @@ def _(mo):
     comparisons (14 rows, fixation probability and time), so one or two misses are expected by
     chance. Bd runs only: `theory.py` has no dB formulas.
     """)
-    return
 
 
 @app.cell
@@ -215,7 +225,6 @@ def _(avian, mo, np, theory):
                                                                        _check["fixation_prob_hi"])
     _check["time_ok"] = (_check["mean_fixation_time"] - _check["time_exact"]).abs() <= 1.96 * _check["mean_fixation_time_se"]
     _check.round(4)
-    return
 
 
 @app.cell
@@ -239,11 +248,21 @@ def _(RATIO_ERROR_NOTE, mo):
     Error bars are 95% intervals (Wilson for `fixation_prob`, 1.96 SE for time; in the middle, see
     the box below).
     """), mo.callout(mo.md(RATIO_ERROR_NOTE), kind="info")])
-    return
 
 
 @app.cell
-def _(BY, COLORS, R_VALUES, UNDIRECTED_PANELS, X, lines, plt, random, stamp, undirected):
+def _(
+    BY,
+    COLORS,
+    R_VALUES,
+    UNDIRECTED_PANELS,
+    X,
+    lines,
+    plt,
+    random,
+    stamp,
+    undirected,
+):
     _n_rows, _n_columns = len(UNDIRECTED_PANELS), max(map(len, UNDIRECTED_PANELS))
     _fig, _axes = plt.subplots(_n_rows, _n_columns, figsize=(7 * _n_columns, 5 * _n_rows), squeeze=False,
                                layout="constrained")
@@ -262,7 +281,6 @@ def _(BY, COLORS, R_VALUES, UNDIRECTED_PANELS, X, lines, plt, random, stamp, und
     _fig.legend(*_axes[0, 0].get_legend_handles_labels(), loc="outside right center", frameon=False, fontsize=9)
     _fig.suptitle(f"Undirected avian shapes against random graphs of the same N and E, r = {R_VALUES}")
     stamp(_fig, undirected)
-    return
 
 
 @app.cell
@@ -284,11 +302,20 @@ def _(mo):
     Grey: no shape there, since `n_parabronchi` x `l_parabronchi` = N - 3 runs only from 16 to
     1024.
     """)
-    return
 
 
 @app.cell
-def _(BY, LABELS, R_VALUES, UNDIRECTED_PANELS, X, heatmap, plt, stamp, undirected):
+def _(
+    BY,
+    LABELS,
+    R_VALUES,
+    UNDIRECTED_PANELS,
+    X,
+    heatmap,
+    plt,
+    stamp,
+    undirected,
+):
     _n_rows, _n_columns = len(UNDIRECTED_PANELS), max(map(len, UNDIRECTED_PANELS))
     _fig, _axes = plt.subplots(_n_rows, _n_columns, figsize=(8 * _n_columns, 4.5 * _n_rows), squeeze=False,
                                layout="constrained")
@@ -297,7 +324,6 @@ def _(BY, LABELS, R_VALUES, UNDIRECTED_PANELS, X, heatmap, plt, stamp, undirecte
             heatmap(_ax, undirected, X, _y, BY, _title, _scale)
     _fig.suptitle(f"Undirected avian shapes over {LABELS.get(BY, BY)} and {LABELS.get(X, X)}, r = {R_VALUES}")
     stamp(_fig, undirected)
-    return
 
 
 @app.cell
@@ -318,7 +344,6 @@ def _(mo):
       undirected, so this mixes shape and one-way flow: it equals middle x (undirected /
       random) from the heatmaps above. **Bold**: outside the middle 95% of the random graphs.
     """)
-    return
 
 
 @app.cell
@@ -331,7 +356,6 @@ def _(BY, DIRECTED_PANELS, LABELS, R_VALUES, X, directed, heatmap, plt, stamp):
             heatmap(_ax, directed, X, _y, BY, _title, _scale)
     _fig.suptitle(f"Directed avian shapes over {LABELS.get(BY, BY)} and {LABELS.get(X, X)}, r = {R_VALUES}")
     stamp(_fig, directed)
-    return
 
 
 if __name__ == "__main__":
