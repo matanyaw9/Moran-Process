@@ -21,7 +21,7 @@ source .venv/bin/activate
 ```
 
 `from moran_graphs import PopulationGraph, simulate` gives the graph factories and the engine.
-`notebooks/try_simulation.ipynb` shows single runs. Plan scripts are in `plans/`. Commands below use the activated
+Plan scripts are in `plans/`. Commands below use the activated
 `.venv` (or `.venv/bin/python`), not `uv run`: `uv run` may rebuild the Rust engine, and the login node kills that.
 
 Finished runs are read in marimo notebooks (`notebooks/*.py`):
