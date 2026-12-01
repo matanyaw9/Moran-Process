@@ -201,7 +201,7 @@ class PopulationGraph:
             branching_factor, depth, create_using=nx.DiGraph if directed else None
         )
         if name is None:
-            name = f"mammalian_b{branching_factor}_d{depth}"
+            name = f"{'directed_' if directed else ''}mammalian_b{branching_factor}_d{depth}"
 
         pos = {}
         def assign_pos(node, x_min, x_max, cur_depth):
