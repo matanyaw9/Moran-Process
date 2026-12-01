@@ -15,10 +15,10 @@ def _():
     import pandas as pd
 
     from moran_graphs import theory
-    from moran_graphs.plots import COLORS, LABELS, heatmap, lines, load, stamp, time_violins
+    from moran_graphs.plots import COLORS, LABELS, RATIO_ERROR_NOTE, heatmap, lines, load, stamp, time_violins
     from moran_graphs.PopulationGraph import PopulationGraph
-    return (COLORS, LABELS, PopulationGraph, heatmap, json, lines, load, mo, np, nx, pd, plt, stamp, theory,
-            time_violins)
+    return (COLORS, LABELS, PopulationGraph, RATIO_ERROR_NOTE, heatmap, json, lines, load, mo, np, nx, pd, plt,
+            stamp, theory, time_violins)
 
 
 @app.cell
@@ -61,7 +61,7 @@ def _(mo):
     mo.md("""
     ## Configuration
 
-    The only cell to edit. The dropdown picks the archived run, its rerun or the rerun's dB twin
+    The only cell to edit. The dropdown picks the run or its dB twin
     (one run at a time: `load` refuses to mix Bd and dB runs). Each figure is a list of rows of
     panels, `(column, title, scale)`; any column listed under Load can go in a panel.
     """)
@@ -71,8 +71,8 @@ def _(mo):
 @app.cell
 def _(mo):
     run_choice = mo.ui.dropdown(
-        ["archive/2026-10-25-avian-shape-sweep", "2026-11-18-avian-shape-sweep", "2026-11-18-avian-shape-sweep-dB"],
-        value="archive/2026-10-25-avian-shape-sweep", label="run")
+        ["2026-11-18-avian-shape-sweep", "2026-11-18-avian-shape-sweep-dB"],
+        value="2026-11-18-avian-shape-sweep", label="run")
     run_choice
     return (run_choice,)
 
@@ -114,7 +114,8 @@ def _(mo):
     - `n_parabronchi`, `l_parabronchi`: the shape. A random graph gets those of the avian shape
       it matches (E - N + 1, and (N - 3) / that), so it sits under that shape on any axis.
     - `<metric>_over_random` (from `load`): over the mean of the random graphs with the same N,
-      E and r. Directed shapes have the same N and E, but the random graphs are undirected.
+      E and r, with a 95% interval `_lo`/`_hi` on the log ratio. Directed shapes have the same
+      N and E, but the random graphs are undirected.
     - `<metric>_random_percentile`: the share of those random graphs below the shape, in %.
       Every random graph ran as many repeats as the shape, so it carries the same Monte Carlo
       noise, which makes the percentile a fair test of "just another random graph".
@@ -218,8 +219,8 @@ def _(avian, mo, np, theory):
 
 
 @app.cell
-def _(mo):
-    mo.md("""
+def _(RATIO_ERROR_NOTE, mo):
+    mo.vstack([mo.md("""
     ## Shape across sizes
 
     One line per `BY` against `X`, with `UNDIRECTED_PANELS`, all set in Configuration. With the
@@ -235,9 +236,9 @@ def _(mo):
     - **Right:** the shape's percentile among those random graphs. The grey band is their
       middle 95%; a line leaving it stands out.
 
-    Error bars are 95% intervals (Wilson for `fixation_prob`, 1.96 SE for time), left only:
-    elsewhere the reference is the random spread.
-    """)
+    Error bars are 95% intervals (Wilson for `fixation_prob`, 1.96 SE for time; in the middle, see
+    the box below).
+    """), mo.callout(mo.md(RATIO_ERROR_NOTE), kind="info")])
     return
 
 

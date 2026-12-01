@@ -13,9 +13,10 @@ def _():
     import networkx as nx
     import pandas as pd
 
-    from moran_graphs.plots import COLORS, LABELS, heatmap, lines, load, stamp, sweep, time_violins
+    from moran_graphs.plots import COLORS, LABELS, RATIO_ERROR_NOTE, heatmap, lines, load, stamp, sweep, time_violins
     from moran_graphs.PopulationGraph import PopulationGraph
-    return COLORS, LABELS, PopulationGraph, heatmap, json, lines, load, mo, nx, pd, plt, stamp, sweep, time_violins
+    return (COLORS, LABELS, PopulationGraph, RATIO_ERROR_NOTE, heatmap, json, lines, load, mo, nx, pd, plt, stamp,
+            sweep, time_violins)
 
 
 @app.cell
@@ -55,8 +56,7 @@ def _(mo):
     mo.md("""
     ## Configuration
 
-    The only cell to edit. The dropdown picks the archived run, its rerun or the rerun's dB twin,
-    at one size or across sizes. One run at a time: `load` refuses to mix Bd and dB runs.
+    The only cell to edit. The dropdown picks a run or its dB twin, at one size or across sizes. One run at a time: `load` refuses to mix Bd and dB runs.
     """)
     return
 
@@ -64,10 +64,9 @@ def _(mo):
 @app.cell
 def _(mo):
     run_choice = mo.ui.dropdown(
-        ["archive/2026-10-07-asymmetric-lungs-size-sweep", "2026-11-18-asymmetric-lungs-size-sweep",
-         "2026-11-18-asymmetric-lungs-size-sweep-dB", "archive/2026-10-06-asymmetric-lungs",
+        ["2026-11-25-asymmetric-lungs-size-sweep-stage-two", "2026-11-25-asymmetric-lungs-size-sweep-dB-stage-two",
          "2026-11-18-asymmetric-lungs", "2026-11-18-asymmetric-lungs-dB"],
-        value="archive/2026-10-07-asymmetric-lungs-size-sweep", label="run")
+        value="2026-11-25-asymmetric-lungs-size-sweep-stage-two", label="run")
     run_choice
     return (run_choice,)
 
@@ -110,23 +109,24 @@ def _(hists, json, mo, results, time_violins):
 
 
 @app.cell
-def _(mo):
-    mo.md("""
+def _(RATIO_ERROR_NOTE, mo):
+    mo.vstack([mo.md("""
     ## Parameter sweep
 
     One category against a kwarg of its recipe, e.g. the asymmetric lungs against
     `flow_ratio`. Points are colored by N, because `n_nodes` is only a target and the built
     tree's N moves with the sweep. Grey bars: the random graphs with the same N and E (middle
     95%), at the same x. Bottom row: each graph over the mean of those random graphs
-    (`*_over_random` columns, added by `load`), which takes N out of the comparison. No error
-    bars there: the spread of the random graphs (grey) is the reference.
+    (`*_over_random` columns, added by `load`), which takes N out of the comparison. Error bars
+    there are the ratio's 95% interval (box below); the spread of the random graphs (grey) is the reference
+    for standing out.
 
     Several kwarg values can build the same graph; the duplicates are dropped, so each point is
     the first value that built its graph (see the `graphs` warning in the verification report).
 
-    Dashed line: the human lung, `flow_ratio` = 0.326. In 2026-10-06-asymmetric-lungs it builds
+    Dashed line: the human lung, `flow_ratio` = 0.326. In 2026-11-18-asymmetric-lungs it builds
     the same tree as 0.32, so that point (N = 33) is the human tree.
-    """)
+    """), mo.callout(mo.md(RATIO_ERROR_NOTE), kind="info")])
     return
 
 
@@ -147,12 +147,12 @@ def _(COLORS, HUMAN_FLOW_RATIO, R_VALUES, plt, results, stamp, sweep):
 
 
 @app.cell
-def _(mo):
-    mo.md("""
+def _(RATIO_ERROR_NOTE, mo):
+    mo.vstack([mo.md("""
     ## Asymmetric lungs across sizes
 
     For a run that sweeps `flow_ratio` at several target sizes (`n_nodes` in the recipe),
-    e.g. 2026-10-07-asymmetric-lungs-size-sweep. One line per `flow_ratio` against the built N,
+    e.g. 2026-11-25-asymmetric-lungs-size-sweep. One line per `flow_ratio` against the built N,
     which misses the target by a few percent; grey: the random trees.
 
     - **Left:** fixation probability and mean fixation time (given fixation).
@@ -161,9 +161,9 @@ def _(mo):
       (top) or slower (bottom) than random. Grey here is each random tree over that same mean:
       the spread a lung has to leave to stand out.
 
-    Error bars are 95% intervals (Wilson for `fixation_prob`, 1.96 SE for time), left only: on
-    the right the reference is the random spread.
-    """)
+    Error bars are 95% intervals (Wilson for `fixation_prob`, 1.96 SE for time; on the right, see
+    the box below).
+    """), mo.callout(mo.md(RATIO_ERROR_NOTE), kind="info")])
     return
 
 

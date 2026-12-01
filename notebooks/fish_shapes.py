@@ -1,26 +1,7 @@
 import marimo
 
-__generated_with = "0.25.2"
+__generated_with = "0.26.0"
 app = marimo.App(width="medium")
-
-
-@app.cell
-def _():
-    import json
-
-    import marimo as mo
-    import matplotlib.pyplot as plt
-    import networkx as nx
-    import numpy as np
-    import pandas as pd
-    import seaborn as sns
-    from matplotlib.colors import LogNorm, Normalize
-
-    from moran_graphs import theory
-    from moran_graphs.plots import COLORS, LABELS, lines, load, stamp, time_violins
-    from moran_graphs.PopulationGraph import PopulationGraph
-    return (COLORS, LABELS, LogNorm, Normalize, PopulationGraph, json, lines, load, mo, np, nx, pd, plt, sns,
-            stamp, theory, time_violins)
 
 
 @app.cell
@@ -53,7 +34,6 @@ def _(mo):
     sets the largest degree (a center node holds `lamellae` lamellae plus its two neighbors),
     so the first panel is the star K_{1,63} and the last is the path P_64.
     """)
-    return
 
 
 @app.cell
@@ -66,7 +46,6 @@ def _(COLORS, PopulationGraph, nx, plt):
                 node_color=COLORS["Fish gill"])
         _ax.set_title(f"n_rods = {_n}, l_rod = {_l}\nlamellae = {_f}", fontsize=8)
     _fig
-    return
 
 
 @app.cell
@@ -74,24 +53,23 @@ def _(mo):
     mo.md("""
     ## Configuration
 
-    The only cell to edit. The dropdown picks the archived run, its rerun or the rerun's dB twin.
+    The only cell to edit. The dropdown picks a run or its dB twin.
     One run at a time: `load` refuses to mix Bd and dB runs.
     """)
-    return
 
 
 @app.cell
 def _(mo):
-    run_choice = mo.ui.dropdown(
-        ["archive/2026-10-25-fish-shape-sweep", "2026-11-18-fish-shape-sweep", "2026-11-18-fish-shape-sweep-dB"],
-        value="archive/2026-10-25-fish-shape-sweep", label="run")
-    run_choice
-    return (run_choice,)
+    _fish_batches = ["2026-11-24-fish-factorial-sweep", "2026-11-24-fish-factorial-sweep-dB"]
+    batch_choice = mo.ui.dropdown(_fish_batches
+        , value="2026-11-24-fish-factorial-sweep",  label="run")
+    batch_choice
+    return (batch_choice,)
 
 
 @app.cell
-def _(run_choice):
-    RUNS = [run_choice.value]
+def _(batch_choice):
+    RUNS = [batch_choice.value]
     R_VALUES = [1.1]  # the figures need exactly one
     return RUNS, R_VALUES
 
@@ -105,7 +83,6 @@ def _(mo):
     random graph with the same N, E and r (`*_over_random`), as in `versus_random`. Here that
     reference is a random tree, since E = N - 1 for every fish graph.
     """)
-    return
 
 
 @app.cell
@@ -127,7 +104,6 @@ def _(RUNS, R_VALUES, json, load, pd):
 def _(fish):
     fish[["n_rods", "l_rod", "lamellae"]].drop_duplicates().sort_values(["n_rods", "l_rod", "lamellae"]).reset_index(
         drop=True)
-    return
 
 
 @app.cell
@@ -138,13 +114,11 @@ def _(mo):
     mean; the numbers at the bottom are the median CV. Where several graphs share a type and N,
     their runs are pooled, so the left half also includes differences between shapes.
     """)
-    return
 
 
 @app.cell
 def _(hists, mo, results, time_violins):
     mo.vstack([time_violins(results, hists, _r) for _r in sorted(results["r"].unique())])
-    return
 
 
 @app.cell
@@ -159,7 +133,6 @@ def _(mo):
     `theory.star` gives no fixation time, so only `fixation_prob` is checked. Bd runs only:
     `theory.py` has no dB formulas.
     """)
-    return
 
 
 @app.cell
@@ -171,7 +144,6 @@ def _(fish, mo, theory):
     _check["fixation_prob_ok"] = _check["fixation_prob_exact"].between(_check["fixation_prob_lo"],
                                                                        _check["fixation_prob_hi"])
     _check.round(4)
-    return
 
 
 @app.cell
@@ -188,7 +160,6 @@ def _(mo):
     as equally strong), as in the avian sweep. Empty regions are shapes the product
     `N = n_rods * (1 + l_rod * (1 + lamellae))` does not allow.
     """)
-    return
 
 
 @app.cell
@@ -213,6 +184,7 @@ def _(LogNorm, Normalize, R_VALUES, np, plt, stamp):
         fig.colorbar(dots, ax=axes, label=title)
         fig.suptitle(f"{title}, r = {R_VALUES[0]}")
         return stamp(fig, df)
+
     return (shape_panels,)
 
 
@@ -220,12 +192,11 @@ def _(LogNorm, Normalize, R_VALUES, np, plt, stamp):
 def _(LABELS, fish, mo, shape_panels):
     mo.vstack([shape_panels(fish, "fixation_prob_over_random", LABELS["fixation_prob_over_random"], "linear"),
                shape_panels(fish, "mean_fixation_time_over_random", LABELS["mean_fixation_time_over_random"], "log")])
-    return
 
 
 @app.cell
-def _(mo):
-    mo.md("""
+def _(RATIO_ERROR_NOTE, mo):
+    mo.vstack([mo.md("""
     ## The three edges of the shape space
 
     Each edge holds one parameter at its smallest value and sweeps the other two against each
@@ -240,9 +211,8 @@ def _(mo):
     Top row is the shape over the mean random tree of the same size, bottom row the raw value
     (time on a log scale). Grey is each random tree over that same mean: the spread a shape has
     to leave to stand out. Error bars are 95% intervals (Wilson for `fixation_prob`, 1.96 SE for
-    time), raw row only, since on the ratio row the random spread is the reference.
-    """)
-    return
+    time; on the ratio rows, see the box below).
+    """), mo.callout(mo.md(RATIO_ERROR_NOTE), kind="info")])
 
 
 @app.cell
@@ -266,12 +236,11 @@ def _(COLORS, LABELS, R_VALUES, fish, lines, plt, random, stamp):
             _ax.set(xscale="log", yscale=_yscale, ylabel=_ylabel)
     _fig.legend(*_axes[1, 0].get_legend_handles_labels(), loc="outside right center", frameon=False, fontsize=9)
     stamp(_fig, fish)
-    return
 
 
 @app.cell
-def _(mo):
-    mo.md("""
+def _(RATIO_ERROR_NOTE, mo):
+    mo.vstack([mo.md("""
     ## One panel per size
 
     Each panel is one N, so it holds every shape of that size, and the grey band is the middle
@@ -285,9 +254,8 @@ def _(mo):
     Every axis is an argument of `line_panels`: `x` with its `xscale`, `lines_by`, each row as
     (column, label, scale), and `panels_by`; the grey band is drawn only when the panels are
     sizes. Each panel has its own x range, since `lamellae` runs up to N - 2. Error bars as in
-    the edge figure, on the raw rows only.
-    """)
-    return
+    the edge figure, on every row.
+    """), mo.callout(mo.md(RATIO_ERROR_NOTE), kind="info")])
 
 
 @app.cell
@@ -323,6 +291,7 @@ def _(R_VALUES, np, plt, random, stamp):
                    loc="outside right center", frameon=False, fontsize=8, ncols=1 + len(values) // 20)
         fig.suptitle(f"One line per {lines_by}, r = {R_VALUES[0]}")
         return stamp(fig, df)
+
     return (line_panels,)
 
 
@@ -336,15 +305,87 @@ def _(LABELS, fish, line_panels, mo):
                     rows=(("mean_fixation_time_over_random", LABELS["mean_fixation_time_over_random"], "log"),
                           ("mean_fixation_time", LABELS["mean_fixation_time"], "log"))),
     ])
+
+
+@app.cell
+def _():
+    # stamp(sns.relplot(fish, kind="scatter", row="n_rods", col="n_nodes",
+    #                   x="mean_fixation_time_over_random", y="fixation_prob", hue="lamellae",
+    #                   facet_kws={"sharey": True}).figure, fish)
+    # Terrible figure. 
     return
 
 
 @app.cell
-def _(fish, sns, stamp):
-    stamp(sns.relplot(fish, kind="scatter", row="n_rods", col="n_nodes",
-                      x="mean_fixation_time_over_random", y="fixation_prob", hue="lamellae",
-                      facet_kws={"sharey": True}).figure, fish)
-    return
+def _(mo):
+    mo.md("""
+    ## The shape space as a board of small multiples
+
+    One panel per (`n_rods`, `l_rod`): columns are `n_rods`, rows are `l_rod`, and `lamellae` runs
+    along x, so each panel holds two parameters still and moves the third. Color is fixation
+    probability, on one scale for the whole board. Panels left blank have no shape in the run (in
+    the factorial sweep, those pairs are over N = 1024 at every `lamellae`).
+
+    N grows along every x axis, since N = `n_rods` * (1 + `l_rod` * (1 + `lamellae`)), so the top
+    board shows size as much as shape. The bottom board divides both by the mean random tree of the
+    same N, which leaves the shape: red above the random tree, blue below.
+
+    (`n_rods`, 2, 0) is the same graph as (`n_rods`, 1, 1), so that graph is drawn in both panels.
+    Hover over a point for its graph and values; drag to zoom, double-click to reset. Every axis is an
+    argument of `board`.
+    """)
+
+
+@app.cell
+def _(LABELS, R_VALUES, make_subplots, np, stamp):
+    def board(df, x, y, color, rows="l_rod", columns="n_rods", xscale="linear", yscale="log",
+              hover=("n_rods", "l_rod", "lamellae", "n_nodes", "fixation_prob", "fixation_prob_over_random",
+                     "mean_fixation_time", "mean_fixation_time_over_random")):
+        # one color scale for the whole board, so a color is the same value in every panel
+        if color.endswith("_over_random"):  # diverging around the random tree, as in shape_panels
+            spread = np.abs(df[color] - 1).max()
+            color_scale = dict(colorscale="RdBu_r", cmin=1 - spread, cmax=1 + spread)
+        else:
+            color_scale = dict(colorscale="Viridis", cmin=df[color].min(), cmax=df[color].max())
+        row_values, column_values = sorted(df[rows].unique()), sorted(df[columns].unique())
+        fig = make_subplots(len(row_values), len(column_values), shared_yaxes="all", horizontal_spacing=0.012,
+                            vertical_spacing=0.025, column_titles=[f"{columns} = {value}" for value in column_values],
+                            row_titles=[f"{rows} = {value}" for value in row_values], x_title=x,
+                            y_title=LABELS.get(y, y))
+        # every panel starts blank; the ones with shapes switch their axes on below
+        fig.update_xaxes(visible=False, type=xscale, nticks=4, tickfont_size=9)
+        fig.update_yaxes(visible=False, type=yscale, tickfont_size=9)
+        template = ("<b>%{text}</b><br>" + "<br>".join(f"{column} = %{{customdata[{i}]:.4g}}"
+                                                       for i, column in enumerate(hover)) + "<extra></extra>")
+        for (row_value, column_value), part in df.groupby([rows, columns]):
+            part = part.sort_values(x)
+            panel = dict(row=row_values.index(row_value) + 1, col=column_values.index(column_value) + 1)
+            fig.add_scatter(x=part[x], y=part[y], mode="lines+markers", line=dict(color="lightgrey", width=1),
+                            marker=dict(color=part[color], coloraxis="coloraxis", size=8,
+                                        line=dict(color="grey", width=0.5)),
+                            text=part["name"], customdata=part[list(hover)], hovertemplate=template,
+                            showlegend=False, **panel)
+            fig.update_xaxes(visible=True, **panel)
+            fig.update_yaxes(visible=True, **panel)
+            if y.endswith("_over_random"):
+                fig.add_hline(1, line_width=0.8, line_color="black", **panel)
+        fig.update_annotations(font_size=10)
+        fig.update_layout(coloraxis=dict(colorbar=dict(title=dict(text=LABELS.get(color, color)), x=1.04),
+                                         **color_scale),
+                          title=f"One panel per {columns} (column) and {rows} (row), r = {R_VALUES[0]}",
+                          template="simple_white", height=130 * len(row_values) + 150)
+        return stamp(fig, df)
+
+    return (board,)
+
+
+@app.cell
+def _(board, fish, mo, pd):
+    # the zoo kept (n_rods, 1, 1) and dropped (n_rods, 2, 0), the same graph: a center node with one lamella is a
+    # two-node filament. Copied to both points here only, so no other figure counts it twice
+    _both = pd.concat([fish, fish.query("l_rod == 1 and lamellae == 1").assign(l_rod=2, lamellae=0)])
+    mo.vstack([board(_both, x="lamellae", y="mean_fixation_time", color="fixation_prob"),
+               board(_both, x="lamellae", y="mean_fixation_time_over_random", color="fixation_prob_over_random")])
 
 
 @app.cell
@@ -361,7 +402,6 @@ def _(mo):
     Right: against the mean shortest path, the same shapes seen as depth rather than hub
     strength. Grey is the random trees of the same sizes.
     """)
-    return
 
 
 @app.cell
@@ -384,7 +424,6 @@ def _(COLORS, LABELS, LogNorm, R_VALUES, fish, plt, random, stamp):
     _axes[0, 0].legend(frameon=False, fontsize=9)
     _fig.suptitle(f"Every fish shape against its hub strength and its depth, r = {R_VALUES[0]}")
     stamp(_fig, fish)
-    return
 
 
 @app.cell
@@ -392,7 +431,45 @@ def _(fish):
     fish[["max_degree", "average_shortest_path_length", "degree_std", "diameter"]].corrwith(
         fish["fixation_prob_over_random"], method="spearman").rename(
         "spearman with fixation_prob_over_random").to_frame().round(3)
-    return
+
+
+@app.cell
+def _():
+    import json
+
+    import marimo as mo
+    import matplotlib.pyplot as plt
+    import networkx as nx
+    import numpy as np
+    import pandas as pd
+    import seaborn as sns
+    from matplotlib.colors import LogNorm, Normalize
+
+    from moran_graphs import theory
+    from moran_graphs.plots import COLORS, LABELS, RATIO_ERROR_NOTE, lines, load, stamp, time_violins
+    from moran_graphs.PopulationGraph import PopulationGraph
+    from plotly.subplots import make_subplots
+
+    return (
+        COLORS,
+        LABELS,
+        LogNorm,
+        Normalize,
+        PopulationGraph,
+        RATIO_ERROR_NOTE,
+        json,
+        lines,
+        load,
+        make_subplots,
+        mo,
+        np,
+        nx,
+        pd,
+        plt,
+        stamp,
+        theory,
+        time_violins,
+    )
 
 
 if __name__ == "__main__":

@@ -5,19 +5,6 @@ app = marimo.App(width="medium")
 
 
 @app.cell
-def _():
-    import marimo as mo
-    import matplotlib.pyplot as plt
-
-    from moran_graphs.hpc import load_report
-    from moran_graphs.plan import DATA_ROOT, load_run
-    from moran_graphs.plots import (load, pilot_agreement, precision, print_run, print_run_report, random_noise_share,
-                                    stamp)
-    return (DATA_ROOT, load, load_report, load_run, mo, pilot_agreement, plt, precision, print_run,
-            print_run_report, random_noise_share, stamp)
-
-
-@app.cell
 def _(mo):
     mo.md("""
     # Run report
@@ -169,6 +156,32 @@ def _(mo, plt, results, stamp):
         stamp(_out, results)
     _out
     return
+
+
+@app.cell
+def _():
+    import marimo as mo
+    import matplotlib.pyplot as plt
+
+    from moran_graphs.hpc import load_report
+    from moran_graphs.plan import DATA_ROOT, load_run
+    from moran_graphs.plots import (load, pilot_agreement, precision, print_run, print_run_report, random_noise_share,
+                                    stamp)
+
+    return (
+        DATA_ROOT,
+        load,
+        load_report,
+        load_run,
+        mo,
+        pilot_agreement,
+        plt,
+        precision,
+        print_run,
+        print_run_report,
+        random_noise_share,
+        stamp,
+    )
 
 
 if __name__ == "__main__":
