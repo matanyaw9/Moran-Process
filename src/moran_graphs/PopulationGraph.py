@@ -150,7 +150,7 @@ class PopulationGraph:
 
 
     @classmethod
-    def grid_graph(cls, width: int, height: int)-> "PopulationGraph":
+    def grid_graph(cls, width: int, height: int, n_nodes: int | None = None)-> "PopulationGraph":
         """
         Creates a rectangular grid (2D lattice) of size width x height.
 
@@ -160,11 +160,18 @@ class PopulationGraph:
         Args:
             width (int): Number of columns.
             height (int): Number of rows.
+            n_nodes (int): Keep only the first n_nodes, row by row, so the last row may be
+                partial. A full rectangle of N nodes is a line when N is prime (13, 31, 127).
         """
         if width < 1 or height < 1:
             raise ValueError("width and height must both be at least 1")
+        if n_nodes is None:
+            n_nodes = width * height
+        if not width * (height - 1) < n_nodes <= width * height:
+            raise ValueError(f"n_nodes={n_nodes} must end in the last row of a {width} x {height} grid")
 
         G = nx.grid_2d_graph(height, width)
+        G.remove_nodes_from([(height - 1, c) for c in range(n_nodes - width * (height - 1), width)])
 
         # Layout: column -> x, row -> -y so row 0 sits at the top, matching the
         # screen-oriented convention used by mammalian_lung_graph.
@@ -173,7 +180,7 @@ class PopulationGraph:
 
         # Compact integer labels (and keep pos) for hashing/simulation layers.
         G = nx.convert_node_labels_to_integers(G)
-        name = f"grid_w{width}_h{height}"
+        name = f"grid_w{width}_h{height}" if n_nodes == width * height else f"grid_w{width}_h{height}_n{n_nodes}"
         return cls(
             G,
             name=name,
@@ -733,7 +740,9 @@ def graph_size(factory: str, **kwargs) -> tuple[int, int]:
             return a["n_nodes"], a["n_nodes"] - 1
         case "grid_graph":
             w, h = a["width"], a["height"]
-            return w * h, w * (h - 1) + h * (w - 1)
+            n = w * h if a["n_nodes"] is None else a["n_nodes"]
+            # every row is a path (n - h edges); every node below the first row has one edge up
+            return n, (n - h) + (n - min(n, w))
         case "avian_graph":
             n, l = a["n_parabronchi"], a["l_parabronchi"]
             return n * l + 3, n * (l + 1) + 2  # each rod is a path of l + 1 edges, plus the 2-edge loop

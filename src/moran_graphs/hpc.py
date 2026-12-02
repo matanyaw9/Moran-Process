@@ -51,7 +51,7 @@ WAIT_SECONDS = 10  # how long a waiting worker sleeps before asking again
 IDLE_LIMIT = 3 * 3600  # no block out and no worker asking for this long: the dispatcher gives up
 WORKER_MEMORY_MB = 1000
 BLOCK_COLUMNS = ("cell_idx", "start", "stop", "worker", "host", "seconds", "received")  # blocks.parquet
-JOB_MEMORY_MB = 8000  # the dispatcher: the zoo's files and the report (respiratory sweep: 1.7 GB in finalize)
+JOB_MEMORY_MB = 16000  # the dispatcher: the zoo's files and the report (finalize: 6.3 GB on a 0.7 GB results.jsonl)
 
 
 def _write_json(path, value):

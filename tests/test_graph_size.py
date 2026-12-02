@@ -15,6 +15,8 @@ SHAPES = [
     ("star_graph", {"n_nodes": 31}),
     ("grid_graph", {"width": 1, "height": 5}),
     ("grid_graph", {"width": 5, "height": 6}),
+    *[("grid_graph", {"width": 6, "height": 6, "n_nodes": n}) for n in (31, 33, 36)],
+    ("grid_graph", {"width": 5, "height": 1, "n_nodes": 3}),
     ("random_graph", {"n_nodes": 20, "n_edges": 19, "seed": 0}),
     ("random_graph", {"n_nodes": 20, "n_edges": 40, "seed": 0}),
     *[("mammalian_lung_graph", {"depth": d, "branching_factor": b}) for b in (1, 2, 3) for d in (1, 4)],
