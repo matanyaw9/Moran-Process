@@ -106,11 +106,15 @@ def summarize_block(start_nodes, outcome, steps, n_changes):
     rows: [start node, outcome, count, steps_sum, steps_sq_sum, changes_sum, changes_sq_sum]
     hist: [outcome, steps_bin, count] for every non-empty bin
     extremes: [outcome, steps_min, steps_max]
-    Squares of step counts overflow int64, so the sums are Python ints, which never overflow; sums do
-    not depend on the order blocks are added in, so merged totals are exact and reproducible."""
+    Sums are exact integers, so they do not depend on the order blocks are added in, and merged totals are
+    reproducible."""
     order = np.lexsort((outcome, start_nodes))
     nodes, codes, steps = np.asarray(start_nodes)[order], np.asarray(outcome)[order], np.asarray(steps)[order]
-    big_steps, big_changes = steps.astype(object), np.asarray(n_changes)[order].astype(object)
+    # uint64 holds every sum when the block's total of squares stays below 2**64 (n_changes <= steps, so the
+    # check covers both). Otherwise Python ints, which never overflow but take about 200 B per run: a 60 s
+    # block of microsecond runs holds millions of runs, more than a worker's 1000 MB.
+    exact = np.uint64 if len(steps) * int(steps.max()) ** 2 < 2**64 else object
+    big_steps, big_changes = steps.astype(exact), np.asarray(n_changes)[order].astype(exact)
     first = np.flatnonzero(np.r_[True, (nodes[1:] != nodes[:-1]) | (codes[1:] != codes[:-1])])
     counts = np.diff(np.r_[first, len(nodes)])
     sums = [np.add.reduceat(x, first) for x in (big_steps, big_steps**2, big_changes, big_changes**2)]

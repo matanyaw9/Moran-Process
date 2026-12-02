@@ -86,11 +86,13 @@ def test_summarize_block_exact_integer_totals():
     assert fixed_hist == [[128, 3]]  # floor(4 log2(2**32 + 2)) = 128 for all three
 
 
-def test_summarize_block_matches_brute_force_on_random_runs():
+# 2**20: squares summed in uint64; 2**40: 500 squares can pass 2**64, so summed as Python ints
+@pytest.mark.parametrize("max_steps", [2**20, 2**40])
+def test_summarize_block_matches_brute_force_on_random_runs(max_steps):
     rng = np.random.default_rng(0)
     start_nodes = rng.integers(0, 7, size=500)
     outcome = rng.choice([FIXED, EXTINCT, CENSORED], size=500).astype(np.int8)
-    steps = rng.integers(0, 2**40, size=500, dtype=np.uint64)
+    steps = rng.integers(0, max_steps, size=500, dtype=np.uint64)
     changes = rng.integers(0, 1000, size=500, dtype=np.uint64)
     result = summarize_block(start_nodes, outcome, steps, changes)
     for node, code, count, steps_sum, steps_sq, changes_sum, changes_sq in result["rows"]:
