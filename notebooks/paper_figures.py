@@ -13,7 +13,8 @@ def _():
 
     from moran_graphs.hpc import load_report
     from moran_graphs.plots import (RATIO_ERROR_NOTE, load, organ_gallery, probability_time_plane,
-                                    size_sweep_versus_random, start_node_degrees, start_node_roles, start_site, structure)
+                                    size_sweep_versus_random, start_node_degrees, start_node_roles, start_site,
+                                    structure)
     return (Path, RATIO_ERROR_NOTE, load, load_report, mo, organ_gallery, pd, probability_time_plane,
             size_sweep_versus_random, start_node_degrees, start_node_roles, start_site, structure)
 
@@ -44,8 +45,10 @@ def _(Path):
                        "2026-11-25-asymmetric-lungs-size-sweep-dB-stage-two"]
     AVIAN_RUNS = ["2026-11-18-avian-shape-sweep-stage-two", "2026-11-18-avian-shape-sweep-dB-stage-two"]
     FISH_RUNS = ["2026-11-24-fish-factorial-sweep-stage-two", "2026-11-24-fish-factorial-sweep-dB-stage-two"]
+    # The organs drawn in Fig 4, run again with every start node held to the 2% standard (stage two holds the graph)
+    START_SITE_RUNS = ["2026-12-02-start-site", "2026-12-02-start-site-dB"]
     FIGURES.mkdir(exist_ok=True)
-    return ASYMMETRIC_RUNS, AVIAN_RUNS, FIGURES, FISH_RUNS, R, SIZE_SWEEP_RUNS
+    return ASYMMETRIC_RUNS, AVIAN_RUNS, FIGURES, FISH_RUNS, R, SIZE_SWEEP_RUNS, START_SITE_RUNS
 
 
 @app.cell
@@ -123,23 +126,26 @@ def _(mo):
     mo.md("""
     ## Figure 4: where the mutant starts
 
-    Read from the per-start-node tables (`nodes.parquet`): every run cycles its start evenly over the nodes,
-    so no new runs are needed. The tables below are the numbers behind panels B to D.
+    Read from the per-start-node tables (`nodes.parquet`): every run cycles its start evenly over the nodes.
+    Panels A and B read the start-site runs, sized so that every start node, not only the whole graph, has a 95%
+    half-width of 2%. Panels C and D read the size sweep. The tables below are the numbers behind C and D.
     """)
     return
 
 
 @app.cell
-def _(SIZE_SWEEP_RUNS, closest, load_report, pd, size_sweep, start_node_degrees, start_node_roles):
+def _(R, SIZE_SWEEP_RUNS, START_SITE_RUNS, both_rules, closest, load_report, pd, size_sweep, start_node_degrees,
+      start_node_roles):
     nodes = pd.concat([load_report(run)["nodes"].assign(run=run) for run in SIZE_SWEEP_RUNS], ignore_index=True)
+    drawn_nodes = pd.concat([load_report(run)["nodes"].assign(run=run) for run in START_SITE_RUNS], ignore_index=True)
     _organs = ("Mammalian lung", "Fish gill", "Avian lung")
-    drawn = pd.concat([closest(size_sweep, category, False, 31) for category in _organs])
+    _start_site = both_rules(START_SITE_RUNS)
+    drawn = pd.concat([closest(_start_site[_start_site["r"] == R], category, False, 31) for category in _organs])
     roles = start_node_roles(pd.concat([closest(size_sweep, category, False, 1023) for category in _organs]), nodes)
     _trees = size_sweep[(size_sweep["category"] == "Random") & (size_sweep["n_nodes"] == 31) & (size_sweep["n_edges"] == 30)]
     degrees = start_node_degrees(_trees, nodes)
-    roles[["category", "n_nodes", "update_rule", "role", "nodes", "n", "n_fixed", "fixation_prob_over_mean",
-           "mean_fixation_time_over_mean"]].round(3)
-    return degrees, drawn, nodes, roles
+    roles[["category", "n_nodes", "update_rule", "role", "nodes", "n", "n_fixed", "fixation_prob_over_mean"]].round(3)
+    return degrees, drawn, drawn_nodes, roles
 
 
 @app.cell
@@ -149,9 +155,9 @@ def _(degrees):
 
 
 @app.cell
-def _(FIGURES, SIZE_SWEEP_RUNS, degrees, drawn, nodes, roles, start_site):
-    _fig = start_site(drawn, nodes, roles, degrees)
-    _fig.savefig(FIGURES / "start_site.pdf", metadata={"Subject": ", ".join(SIZE_SWEEP_RUNS)})
+def _(FIGURES, SIZE_SWEEP_RUNS, START_SITE_RUNS, degrees, drawn, drawn_nodes, roles, start_site):
+    _fig = start_site(drawn, drawn_nodes, roles, degrees)
+    _fig.savefig(FIGURES / "start_site.pdf", metadata={"Subject": ", ".join(START_SITE_RUNS + SIZE_SWEEP_RUNS)})
     _fig
     return
 

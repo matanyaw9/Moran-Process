@@ -642,54 +642,64 @@ def start_node_degrees(results, nodes, top_degree=5):
     return pd.concat(rows).groupby(["update_rule", "degree"]).mean().reset_index()
 
 
+def _start_node_maps(fig, drawn, nodes, column, norm, cmap, label, extend="neither"):
+    """The organs in drawn (their results rows under both rules), Bd above and dB below, each node colored by column
+    ("fixation_prob" or "mean_fixation_time") of the runs started on it over the organ's mean, with a colorbar
+    (extend marks the clipped side)."""
+    names = list(dict.fromkeys(drawn["name"]))
+    axes = fig.subplots(2, len(names))
+    for ax_row, rule in zip(axes, ("Bd", "dB")):
+        for ax, name in zip(ax_row, names):
+            row = drawn[(drawn["name"] == name) & (drawn["update_rule"] == rule)].iloc[0]
+            part = _start_nodes(row, nodes)
+            # the organ's mean is over the runs the column averages: all runs for the probability, fixed runs for time
+            weights = part["n"] if column == "fixation_prob" else part["n_fixed"]
+            ratio = (part[column] / np.average(part[column].fillna(0), weights=weights)).to_numpy()
+            _draw(ax, row, cmap(norm(np.clip(ratio, norm.vmin, norm.vmax))), node_size=14)
+            ax.set_title(f"{rule}: {row['category']}, N = {row['n_nodes']}", fontsize=7)
+    fig.colorbar(ScalarMappable(norm, cmap), ax=axes, shrink=0.6, format="{x:g}", label=label, extend=extend)
+
+
 def start_site(drawn, nodes, roles, degrees):
-    """Paper figure: where the mutant starts. A: organs (drawn: their results rows under both rules), nodes colored
-    by the fixation probability of the runs started there over the organ's mean, Bd above and dB below. B and C:
-    fixation probability and mean fixation time (given fixation) by start role over the organ's mean, from
+    """Paper figure: where the mutant starts. A and B: organs (drawn: their results rows under both rules), Bd
+    above dB, nodes colored by the fixation probability (A) and the mean fixation time given fixation (B) of the
+    runs started there over the organ's mean. C: fixation probability by start role over the organ's mean, from
     start_node_roles. D: random graphs by start degree with the neutral prediction, from start_node_degrees.
     No stamp."""
-    names = list(dict.fromkeys(drawn["name"]))
-    norm = LogNorm(1 / 10, 10)
-    cmap = plt.get_cmap("RdBu_r")
     order = ["alveolus", "airway", "lamella", "filament", "arch", "parabronchus", "air sac"]
     x = {role: i for i, role in enumerate(order)}
     floor = 1 / 300  # an air sac under Bd almost never fixes; drawn at the bottom as a down triangle
     with plt.rc_context(PAPER_FONTS):
-        fig = plt.figure(figsize=(PAPER_WIDTH, 5.6), layout="constrained")
-        top, bottom = fig.subfigures(2, 1, height_ratios=(1.15, 1))
-        axes = top.subplots(2, len(names))
-        for ax_row, rule in zip(axes, ("Bd", "dB")):
-            for ax, name in zip(ax_row, names):
-                row = drawn[(drawn["name"] == name) & (drawn["update_rule"] == rule)].iloc[0]
-                part = _start_nodes(row, nodes)
-                prob = (part["n_fixed"] / part["n"]).to_numpy()
-                _draw(ax, row, cmap(norm(np.clip(prob / prob.mean(), norm.vmin, norm.vmax))), node_size=14)
-                ax.set_title(f"{rule}: {row['category']}, N = {row['n_nodes']}", fontsize=7)
-        top.text(0, 1, "A", fontweight="bold", fontsize=9, va="top")
-        top.colorbar(ScalarMappable(norm, cmap), ax=axes, shrink=0.6, format="{x:g}",
-                     label="fixation probability from\nthe node / organ mean")
-        ax_prob, ax_time, ax_degree = bottom.subplots(1, 3, width_ratios=(1.3, 1.3, 1))
+        fig = plt.figure(figsize=(PAPER_WIDTH, 7.4), layout="constrained")
+        probability_maps, time_maps, bottom = fig.subfigures(3, 1, height_ratios=(1, 1, 0.95))
+        # linear, since per-node ratios at N about 31 span 0.15 to 5 (under 100-fold); centered on 1 so a node at
+        # 1.5 and one at 0.5 look equally strong, which clips the dB air sacs (5) and filaments (3) at 2
+        _start_node_maps(probability_maps, drawn, nodes, "fixation_prob", Normalize(0, 2), plt.get_cmap("RdBu_r"),
+                         "fixation probability from\nthe node / organ mean", extend="max")
+        # per-node times span 0.88 to 1.12 of the organ mean; centered on 1, nothing clips
+        _start_node_maps(time_maps, drawn, nodes, "mean_fixation_time", Normalize(0.85, 1.15), plt.get_cmap("PuOr_r"),
+                         "mean fixation time from\nthe node / organ mean")
+        for subfigure, letter in ((probability_maps, "A"), (time_maps, "B")):
+            subfigure.text(0, 1, letter, fontweight="bold", fontsize=9, va="top")
+        ax_prob, ax_degree = bottom.subplots(1, 2, width_ratios=(1.3, 1))
         roles = roles[roles["role"].isin(order)]
         for rule, offset in (("Bd", -0.15), ("dB", 0.15)):
             part = roles[roles["update_rule"] == rule]
             xs = part["role"].map(x) + offset
-            prob, time = part["fixation_prob_over_mean"], part["mean_fixation_time_over_mean"]
+            prob = part["fixation_prob_over_mean"]
             ax_prob.scatter(xs[prob >= floor], prob[prob >= floor], s=16, label=rule, **RULE_STYLE[rule])
             ax_prob.scatter(xs[prob < floor], np.full((prob < floor).sum(), floor), s=16,
                             **(RULE_STYLE[rule] | {"marker": "v"}))
-            ax_time.scatter(xs, time, s=16, **RULE_STYLE[rule])
             at_rule = degrees[degrees["update_rule"] == rule]
             ax_degree.scatter(at_rule["degree"], at_rule["fixation_prob_over_mean"], s=16, **RULE_STYLE[rule])
             ax_degree.plot(at_rule["degree"], at_rule["neutral"], "-", lw=1, color=RULE_STYLE[rule]["color"])
-        for ax, y, title in ((ax_prob, "fixation probability", "B"), (ax_time, "mean fixation time", "C")):
-            ax.axhline(1, color="0.2", ls="--", lw=1)
-            ax.set_xticks(range(len(order)), order, rotation=45, ha="right")
-            for boundary in (1.5, 4.5):  # mammalian | fish | avian
-                ax.axvline(boundary, color="0.7", lw=0.8)
-            ax.set(yscale="log", ylabel=f"{y}\nfrom the role / organ mean")
-            ax.set_title(title, loc="left", fontweight="bold")
-            ax.grid(axis="x", visible=False)
-        ax_time.set(ylim=(0.5, 2), yticks=(0.5, 0.7, 1, 1.4, 2))
+        ax_prob.axhline(1, color="0.2", ls="--", lw=1)
+        ax_prob.set_xticks(range(len(order)), order, rotation=45, ha="right")
+        for boundary in (1.5, 4.5):  # mammalian | fish | avian
+            ax_prob.axvline(boundary, color="0.7", lw=0.8)
+        ax_prob.set(yscale="log", ylabel="fixation probability\nfrom the role / organ mean")
+        ax_prob.set_title("C", loc="left", fontweight="bold")
+        ax_prob.grid(axis="x", visible=False)
         ax_prob.legend(frameon=False, loc="lower left")
         ax_degree.axhline(1, color="0.2", ls="--", lw=1)
         ax_degree.set(yscale="log", xlabel="start-node degree", ylabel="fixation probability\nfrom the node / tree mean",
@@ -698,7 +708,7 @@ def start_site(drawn, nodes, roles, degrees):
         ax_degree.set_yticks((0.3, 0.5, 1, 2))
         ax_degree.text(3.1, 0.8, "lines: neutral\nprediction", fontsize=7, color="0.3", va="center")
         ax_degree.set_title("D", loc="left", fontweight="bold")
-        for ax in (ax_prob, ax_time, ax_degree):
+        for ax in (ax_prob, ax_degree):
             ax.yaxis.set_major_formatter("{x:g}")
             ax.yaxis.set_minor_formatter("")
     return fig
