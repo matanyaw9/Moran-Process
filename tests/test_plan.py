@@ -90,6 +90,8 @@ def test_make_run_refuses_what_cannot_run():
         with pytest.raises(ValueError):
             plan.make_run("x", "zoo", [1.1], 10, seed=1, update_rule=update_rule)
     assert plan.make_run("x", "zoo", [1.1], 10, seed=1, update_rule="mixed:.50")["update_rule"] == "mixed:0.5"
+    with pytest.raises(ValueError, match="stage_two"):
+        plan.make_run("x", "zoo", [1.1], 10, seed=1, stage_two="probability")
     with pytest.raises(ValueError, match="repeated r"):
         plan.make_run("x", "zoo", [1.1, 1.1], 10, seed=1)
     with pytest.raises(ValueError, match="max_steps"):
@@ -112,3 +114,12 @@ def test_random_graph_is_uniform_over_connected_labeled_graphs(n_nodes, n_edges)
     counts = np.array([draws.count(g) for g in graphs])
     assert counts.sum() == len(draws)  # every draw is a connected graph with these N and E
     assert stats.chisquare(counts).pvalue > 1e-3
+
+
+def test_stage_two_sizes_n_for_both_metrics_or_the_time_alone():
+    pilot_results = pd.DataFrame({"hash": ["a" * 64], "r": [1.0], "n_fixed": [100], "fixation_prob": [0.01],
+                                  "fixation_time_sd": [50.0], "mean_fixation_time": [100.0], "factory": ["star_graph"]})
+    # CV^2 = 0.25 is below 1 - p = 0.99: n = 9604 * 0.99 / 0.01 for both metrics, 9604 * 0.25 / 0.01 for the time
+    for stage_two, n_runs in ((True, 951_000), ("time", 241_000)):
+        pilot = plan.make_run("pilot", "zoo", [1.0], 10_000, seed=1, stage_two=stage_two)
+        assert plan.stage_two_run(pilot, pilot_results, "pilot-stage-two", 101)["n"] == [["a" * 64, 1.0, n_runs]]

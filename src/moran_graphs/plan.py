@@ -308,7 +308,10 @@ def compute_zoo_properties(name):
 def make_run(name, zoo, r_values, n, seed, update_rule="Bd", engine="rust", max_steps=10**10,
              description="", stage_two=False):
     """stage_two makes this run a pilot: once it is done, the plan's dispatcher saves and runs its stage
-    two (stage_two_run)."""
+    two (stage_two_run). True sizes the stage two for fixation_prob and the mean fixation time, "time"
+    for the time alone (r = 1, where fixation_prob is exactly 1/N)."""
+    if stage_two not in (False, True, "time"):
+        raise ValueError(f"stage_two must be False, True or 'time', not {stage_two!r}")
     kind, colon, q = update_rule.partition(":")
     if kind not in RULE_ENGINES or bool(colon) != (kind == "mixed"):
         raise ValueError(f"unknown update_rule {update_rule!r}, available: Bd, dB, link, mixed:q")
@@ -338,10 +341,10 @@ def make_run(name, zoo, r_values, n, seed, update_rule="Bd", engine="rust", max_
         if any(k < 1 or k >= 2**32 or r <= 0 for _, r, k in n):
             raise ValueError("stage-two cells need positive r and n in [1, 2**32)")
         if stage_two:
-            raise ValueError("a pilot (stage_two=True) has one n for every cell")
+            raise ValueError("a pilot (stage_two set) has one n for every cell")
     return {"name": name, "description": description, "zoo": zoo, "r_values": r_values,
             "n": n, "update_rule": update_rule, "engine": engine, "seed": int(seed),
-            "max_steps": int(max_steps), "stage_two": bool(stage_two)}
+            "max_steps": int(max_steps), "stage_two": stage_two if stage_two == "time" else bool(stage_two)}
 
 
 def save_run(run):
@@ -425,8 +428,9 @@ def cells(run, graphs):
 def stage_two_run(pilot_run, pilot_results, name, seed, target=HALF_WIDTH_TARGET,
                   random_target=HALF_WIDTH_TARGET):
     """The pilot's zoo again with a fresh seed, and n per (hash, r) sized from the pilot: a 95%
-    relative CI half-width of at most `target` on both fixation_prob and mean_fixation_time
-    (`random_target` for random graphs). The pilot only sizes n; its runs are not pooled.
+    relative CI half-width of at most `target` on both fixation_prob and mean_fixation_time, or on
+    the time alone when the pilot's stage_two is "time" (`random_target` for random graphs). The
+    pilot only sizes n; its runs are not pooled.
 
     pilot_results is the pilot's report results table. Normal approximation, with p the fixation
     probability and CV the coefficient of variation of the fixation time: half-width / p =
@@ -440,11 +444,14 @@ def stage_two_run(pilot_run, pilot_results, name, seed, target=HALF_WIDTH_TARGET
     p = pilot_results["fixation_prob"]
     cv = pilot_results["fixation_time_sd"] / pilot_results["mean_fixation_time"]
     eps = np.where(pilot_results["factory"] == "random_graph", random_target, target)
-    n = np.ceil(((Z95 / eps) ** 2 * np.maximum(1 - p, cv ** 2) / p) / 1000).astype(np.int64) * 1000
+    time_only = pilot_run["stage_two"] == "time"
+    need = cv ** 2 if time_only else np.maximum(1 - p, cv ** 2)
+    n = np.ceil(((Z95 / eps) ** 2 * need / p) / 1000).astype(np.int64) * 1000
     table = [[h, float(r), int(k)] for h, r, k in zip(pilot_results["hash"], pilot_results["r"], n)]
     run = make_run(name, pilot_run["zoo"], pilot_run["r_values"], table, seed,
                    pilot_run["update_rule"], pilot_run["engine"], pilot_run["max_steps"],
-                   f"stage two of {pilot_run['name']}: n per cell for a 95% relative half-width")
+                   f"stage two of {pilot_run['name']}: n per cell for a 95% relative half-width"
+                   + (" of the mean fixation time" if time_only else ""))
     run["pilot"] = pilot_run["name"]  # plots compare the two
     return run
 
