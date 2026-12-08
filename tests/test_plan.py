@@ -83,9 +83,13 @@ def test_run_is_frozen(tmp_path, monkeypatch):
 def test_make_run_refuses_what_cannot_run():
     with pytest.raises(ValueError, match="update_rule"):
         plan.make_run("x", "zoo", [1.1], 10, seed=1, update_rule="bad")
-    for engine in ("rust-skip", "python"):
-        with pytest.raises(ValueError, match="dB"):
-            plan.make_run("x", "zoo", [1.1], 10, seed=1, update_rule="dB", engine=engine)
+    for update_rule, engine in (("dB", "rust-skip"), ("dB", "python"), ("link", "rust"), ("mixed:0.5", "rust-skip")):
+        with pytest.raises(ValueError, match=update_rule.partition(":")[0]):
+            plan.make_run("x", "zoo", [1.1], 10, seed=1, update_rule=update_rule, engine=engine)
+    for update_rule in ("mixed", "Bd:0.5", "mixed:0", "mixed:1"):
+        with pytest.raises(ValueError):
+            plan.make_run("x", "zoo", [1.1], 10, seed=1, update_rule=update_rule)
+    assert plan.make_run("x", "zoo", [1.1], 10, seed=1, update_rule="mixed:.50")["update_rule"] == "mixed:0.5"
     with pytest.raises(ValueError, match="repeated r"):
         plan.make_run("x", "zoo", [1.1, 1.1], 10, seed=1)
     with pytest.raises(ValueError, match="max_steps"):

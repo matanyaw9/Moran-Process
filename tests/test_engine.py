@@ -43,10 +43,19 @@ def test_negative_weights_and_update_rule_errors():
     W = sp.csr_matrix(([-1.0], ([0], [0])), shape=(1, 1))
     with pytest.raises(ValueError, match="W"):
         simulate(W, np.array([True, False]), 1.0, np.array([], dtype=np.uint64))
-    with pytest.raises(ValueError, match="skip_null_steps"):
-        simulate(complete(2), initial(2), 1.0, np.array([1], dtype=np.uint64), update_rule="dB", skip_null_steps=True)
-    with pytest.raises(ValueError, match="update_rule"):
-        simulate(complete(2), initial(2), 1.0, np.array([1], dtype=np.uint64), update_rule="bad")
+    for update_rule, skip in (("dB", True), ("mixed:0.5", True), ("link", False)):
+        with pytest.raises(ValueError, match="skip_null_steps"):
+            simulate(complete(2), initial(2), 1.0, np.array([1], dtype=np.uint64), update_rule, skip_null_steps=skip)
+    for update_rule in ("bad", "mixed:1", "mixed:0", "mixed:x", "mixed"):
+        with pytest.raises(ValueError, match="update_rule"):
+            simulate(complete(2), initial(2), 1.0, np.array([1], dtype=np.uint64), update_rule=update_rule)
+
+
+def test_link_and_mixed_run():
+    seeds = np.arange(20, dtype=np.uint64)
+    for update_rule, skip in (("link", True), ("mixed:0.3", False)):
+        result = simulate(complete(5), initial(5), 1.5, seeds, update_rule, skip_null_steps=skip, max_steps=100_000)
+        assert set(result["outcome"]).issubset({EXTINCT, FIXED})
 
 
 @pytest.mark.parametrize("engine", ENGINES.values())

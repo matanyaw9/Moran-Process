@@ -21,7 +21,8 @@ NOT_FACTORIES = {"sample_random_graphs"}  # a classmethod, but it returns a list
 Z95 = 1.96
 HALF_WIDTH_TARGET = 0.02  # 95% relative CI half-width that stage two sizes n for
 STAGE_TWO_SEED_OFFSET = 100  # a stage two's seed is its pilot's + 100
-UPDATE_RULES = ("Bd", "dB")
+# The engines each update rule runs on. "mixed" is written mixed:q: each step is Bd with probability q, else dB.
+RULE_ENGINES = {"Bd": ("rust", "rust-skip", "python"), "dB": ("rust",), "link": ("rust-skip",), "mixed": ("rust",)}
 DATA_ROOT = Path(os.environ.get("MORAN_GRAPHS_DATA", "/home/labs/pilpel/matanyaw/moran-graphs-data"))
 
 
@@ -308,12 +309,17 @@ def make_run(name, zoo, r_values, n, seed, update_rule="Bd", engine="rust", max_
              description="", stage_two=False):
     """stage_two makes this run a pilot: once it is done, the plan's dispatcher saves and runs its stage
     two (stage_two_run)."""
-    if update_rule not in UPDATE_RULES:
-        raise ValueError(f"unknown update_rule {update_rule!r}, available: {', '.join(UPDATE_RULES)}")
+    kind, colon, q = update_rule.partition(":")
+    if kind not in RULE_ENGINES or bool(colon) != (kind == "mixed"):
+        raise ValueError(f"unknown update_rule {update_rule!r}, available: Bd, dB, link, mixed:q")
+    if kind == "mixed":
+        if not 0 < float(q) < 1:
+            raise ValueError("mixed:q needs 0 < q < 1 (q = 1 is Bd, q = 0 is dB)")
+        update_rule = f"mixed:{float(q)}"  # one spelling per q, since results join on update_rule
     if engine not in ENGINES:
         raise ValueError(f"unknown engine {engine!r}, available: {', '.join(ENGINES)}")
-    if update_rule == "dB" and engine != "rust":
-        raise ValueError("dB runs on the 'rust' engine only (null-step skipping and the Python engine are Bd only)")
+    if engine not in RULE_ENGINES[kind]:
+        raise ValueError(f"{kind} runs on the {' or '.join(RULE_ENGINES[kind])} engine only")
     if not isinstance(seed, (int, np.integer)):
         raise TypeError("seed must be an int, every random draw needs a recorded seed")
     r_values = [float(r) for r in r_values]

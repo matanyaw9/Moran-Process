@@ -49,8 +49,11 @@ def simulate(W, initial, r, seeds, update_rule="Bd", max_steps=10**10, skip_null
     update_rule="Bd": reproducer i drawn by fitness, offspring onto j with probability
     W[i, j] / sum_k W[i, k]. update_rule="dB": dying node i drawn uniformly, parent j with
     probability f_j W[j, i] / sum_k f_k W[k, i] (raw weights, as in Allen et al. 2017).
+    update_rule="link": edge j -> i (j replaces i) drawn with probability f_j W[j, i] over all edges
+    (Lieberman et al. 2005); skip_null_steps=True only. update_rule="mixed:q", 0 < q < 1: each step is
+    Bd with probability q, else dB; skip_null_steps=False only.
 
-    skip_null_steps=True (Bd only) draws the number of steps that change nothing instead of
+    skip_null_steps=True (Bd and link) draws the number of steps that change nothing instead of
     simulating them: the same distribution, but different numbers from the same seeds.
     """
     W, initial, seeds = _checked(W, initial, r, seeds)

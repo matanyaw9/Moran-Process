@@ -714,7 +714,7 @@ def start_node_degrees(results, nodes, top_degree=5):
         degree = np.diff(read_graph(load_run(row["run"])["zoo"], row["graph_idx"]).indptr)
         part = _start_nodes(row, nodes)
         prob = (part["n_fixed"] / part["n"]).to_numpy()
-        neutral = 1 / degree if row["update_rule"] == "Bd" else degree.astype(float)
+        neutral = {"Bd": 1 / degree, "dB": degree.astype(float)}[row["update_rule"]]
         rows.append(pd.DataFrame({"update_rule": row["update_rule"], "degree": np.minimum(degree, top_degree),
                                   "fixation_prob_over_mean": prob / prob.mean(), "neutral": neutral / neutral.mean()}))
     return pd.concat(rows).groupby(["update_rule", "degree"]).mean().reset_index()

@@ -68,12 +68,15 @@ simulate(W, initial, r, seeds, update_rule="Bd", max_steps=10**10)
 # -> {"outcome": int8[n], "steps": uint64[n], "n_changes": uint64[n]}
 #    outcome: FIXED = 1, EXTINCT = 0, CENSORED = -1 (max_steps reached; never counted as extinct)
 ```
-Engines are entries of `engine.ENGINES`: `"rust"`, `"rust-skip"` (null-step skipping, Bd only: same
+Engines are entries of `engine.ENGINES`: `"rust"`, `"rust-skip"` (null-step skipping, Bd and link: same
 distribution, different use of random numbers, so different numbers from the same seeds) and
-`"python"` (slow reference for tests). A run names one engine. Bd: reproducer by fitness, then a
+`"python"` (slow reference for tests, Bd only). A run names one engine. Bd: reproducer by fitness, then a
 neighbour by the W row. dB: dying node i uniform, then a parent j among in-neighbours with probability
-f_j W[j, i] / sum_k f_k W[k, i] (raw weights, as in Allen et al. 2017); `"rust"` only. Out-degree 0:
-a wasted step, not an error.
+f_j W[j, i] / sum_k f_k W[k, i] (raw weights, as in Allen et al. 2017); `"rust"` only. link: edge j -> i
+(j replaces i) with probability f_j W[j, i] over all edges (Lieberman et al. 2005), which gives the Moran
+fixation probability on every undirected graph; `"rust-skip"` only. mixed:q: each step Bd with
+probability q, else dB (Tkadlec et al. 2020's delta-dB, delta = 1 - q); `"rust"` only, and `make_run`
+writes q as `float(q)` so each q has one spelling. Out-degree 0: a wasted step under Bd, not an error.
 
 ## Block results (exact)
 

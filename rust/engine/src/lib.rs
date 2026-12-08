@@ -23,10 +23,18 @@ mod python {
     ) -> PyResult<(Bound<'py, PyArray1<i8>>, Bound<'py, PyArray1<u64>>, Bound<'py, PyArray1<u64>>)> {
         let rule = match update_rule {
             "Bd" => Rule::Bd,
-            "dB" if skip_null_steps => return Err(PyValueError::new_err("skip_null_steps is Bd only")),
             "dB" => Rule::Db,
-            _ => return Err(PyValueError::new_err("update_rule must be 'Bd' or 'dB'")),
+            "link" => Rule::Link,
+            _ => match update_rule.strip_prefix("mixed:").map(str::parse::<f64>) {
+                Some(Ok(q)) if 0.0 < q && q < 1.0 => Rule::Mixed(q),
+                _ => return Err(PyValueError::new_err("update_rule must be 'Bd', 'dB', 'link' or 'mixed:q' with 0 < q < 1")),
+            },
         };
+        match (rule, skip_null_steps) {
+            (Rule::Db | Rule::Mixed(_), true) => return Err(PyValueError::new_err("skip_null_steps is Bd and link only")),
+            (Rule::Link, false) => return Err(PyValueError::new_err("link needs skip_null_steps")),
+            _ => {}
+        }
         let (indptr, indices, weights) = (indptr.as_slice()?, indices.as_slice()?, weights.as_slice()?);
         let (initial, seeds) = (initial.as_slice()?, seeds.as_slice()?);
         let runs = py.detach(|| {
