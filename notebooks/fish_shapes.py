@@ -80,7 +80,7 @@ def _(mo):
     ## Load
 
     `load` also divides every graph's fixation probability and mean fixation time by the mean
-    random graph with the same N, E and r (`*_over_random`), as in `versus_random`. Here that
+    random graph with the same N, E and r (`*_over_random`), as in `graph_vs_control`. Here that
     reference is a random tree, since E = N - 1 for every fish graph.
     """)
 

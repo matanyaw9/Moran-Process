@@ -19,8 +19,9 @@ import plotly.express as px
 import plotly.graph_objects as go
 import seaborn as sns
 from matplotlib.cm import ScalarMappable
-from matplotlib.colors import LogNorm, Normalize
+from matplotlib.colors import LogNorm, Normalize, to_rgb
 from matplotlib.ticker import LogLocator
+from plotly.subplots import make_subplots
 
 from moran_graphs.engine import FIXED
 from moran_graphs.hpc import load_report
@@ -28,7 +29,6 @@ from moran_graphs.plan import (DATA_ROOT, HALF_WIDTH_TARGET, Z95, load_run, load
                                run_dir, zoo_dir)
 from moran_graphs.PopulationGraph import PopulationGraph
 from moran_graphs.properties import graph_from_W, properties
-from moran_graphs.theory import complete, fixation, formulas
 
 # Set on import, so notebooks that import plots draw in the same style as the saved files.
 sns.set_theme(style="whitegrid", context="notebook", font_scale=1.2)
@@ -55,12 +55,17 @@ LABELS = {
     "fixation_prob": "fixation probability",
     "mean_fixation_time": "mean fixation time (steps), given fixation",
     "fixation_time_sd": "sd of fixation time (steps), given fixation",
+    "changes_mean_given_extinct": "mean state changes, given extinction",
+    "absorption_time": "mean absorption time (steps), fixed or extinct",
     "fixation_prob_over_random": "fixation probability / mean random",
     "mean_fixation_time_over_random": "mean fixation time / mean random",
     "n_nodes": "N",
     "n_edges": "E",
+    "graph_type": "graph type",
 }
 MATCHED_METRICS = ("fixation_prob", "mean_fixation_time")  # compared with random graphs of the same N, E and r
+RATIO_METRICS = (*MATCHED_METRICS, "absorption_time")  # every metric load() gives ratios over random and the controls
+CONTROLS = ("Complete", "Grid")  # undirected, one graph at every N of a size sweep, compared at the same N and r
 # Paper figures: 5.75 in text width, 8 pt text and 9 pt titles at print size
 PAPER_WIDTH = 5.75
 PAPER_FONTS = {"font.size": 8, "axes.labelsize": 8, "xtick.labelsize": 8, "ytick.labelsize": 8, "legend.fontsize": 8,
@@ -69,7 +74,8 @@ PAPER_FONTS = {"font.size": 8, "axes.labelsize": 8, "xtick.labelsize": 8, "ytick
 ROLE_COLORS = {"trachea": "#000000", "airway": "#8C510A", "alveolus": "#DFC27D", "air sac": "#1B5E20",
                "parabronchus": "#81C784", "arch": "#084182", "filament": "#4292C6", "lamella": "#C6DBEF"}
 RULE_STYLE = {"Bd": dict(color="0.1", marker="o"), "dB": dict(color="#D55E00", marker="s")}
-HOVER = ("n_nodes", "n_edges", "r", "run", "kwargs")  # shown under the graph's name, in this order
+HOVER = ("n_nodes", "n_edges", "r", "fixation_prob_over_random", "mean_fixation_time_over_random", "run",
+         "kwargs")  # shown under the graph's name, in this order
 # matplotlib marker -> the same shape in plotly, so both scatter functions agree
 MARKERS = {"o": "circle", "s": "square", "^": "triangle-up", "D": "diamond", "v": "triangle-down", "P": "cross",
            "X": "x", "*": "star"}
@@ -130,21 +136,59 @@ def print_run_report(name):
 
 
 def load(runs):
-    """results and histograms of every run, with `run` and `update_rule` columns and the comparison
-    with matched random graphs (see _versus_random). Raises if a run has not been finalized, or if
-    the runs mix update rules: their random graphs would pool into one reference."""
+    """results and histograms of every run, with `run`, `update_rule`, `graph_type` and `absorption_time` columns
+    and the comparison with matched random graphs and with the controls (see _versus_random, _versus_controls).
+    graph_type is the category, with
+    " (directed)" added for a directed graph: a type of its own in figures that list types. Raises if
+    a run has not been finalized, or if the runs mix update rules: their random graphs would pool into
+    one reference."""
     results, hists = [], []
     for name in runs:
         report = load_report(name)
         results.append(report["results"].assign(run=name, update_rule=load_run(name)["update_rule"]))
         hists.append(report["histograms"].assign(run=name))
     results = pd.concat(results, ignore_index=True)
+    results["graph_type"] = results["category"].where(~results["is_directed"], results["category"] + " (directed)")
     if results["update_rule"].nunique() > 1:
         raise ValueError(f"runs mix update rules {sorted(results['update_rule'].unique())}: load each rule separately")
     repeated = results.groupby(["hash", "r"])["run"].nunique().gt(1).sum()
     if repeated:
         print(f"{repeated} (graph, r) cells appear in more than one run, each is drawn once per run")
-    return _versus_random(results), pd.concat(hists, ignore_index=True)
+    _add_absorption_time(results)
+    return _versus_controls(_versus_random(results)), pd.concat(hists, ignore_index=True)
+
+
+def _add_absorption_time(results):
+    """absorption_time: mean steps to fixation or extinction over the fixed and extinct runs (censored runs left out),
+    and its SE absorption_time_se. The pooled runs' sample variance is exact from each outcome's count, mean and SD:
+    the sum of squares within each outcome plus each outcome's count times its mean's squared distance from the
+    pooled mean."""
+    counts = results[["n_fixed", "n_extinct"]].to_numpy(dtype=float)
+    # NaN where an outcome has no runs (mean) or one run (SD): its count, or count - 1, is then 0
+    means = results[["mean_fixation_time", "mean_extinction_time"]].fillna(0).to_numpy()
+    sds = results[["fixation_time_sd", "extinction_time_sd"]].fillna(0).to_numpy()
+    n = counts.sum(axis=1)
+    mean = (counts * means).sum(axis=1) / n
+    squares = ((counts - 1) * sds**2 + counts * (means - mean[:, None]) ** 2).sum(axis=1)
+    results["absorption_time"] = mean
+    results["absorption_time_se"] = np.sqrt(squares / (n - 1) / n)
+
+
+def _relative_se(results):
+    """Relative SE of each graph's own estimates: Katz's SE of log p for a proportion, SE / mean for a mean."""
+    return {"fixation_prob": np.sqrt((1 - results["fixation_prob"]) / results["n_fixed"]),
+            "mean_fixation_time": results["mean_fixation_time_se"] / results["mean_fixation_time"],
+            "absorption_time": results["absorption_time_se"] / results["absorption_time"]}
+
+
+def _add_ratio(results, metric, control, reference, relative_se, reference_relative_se):
+    """<metric>_over_<control>: results' metric over reference, with its 95% CI _lo/_hi. Delta method on
+    log(ratio): the two estimates are independent, so their relative SEs add in quadrature."""
+    ratio = results[metric] / reference
+    log_se = np.hypot(relative_se, reference_relative_se)
+    results[f"{metric}_over_{control}"] = ratio
+    results[f"{metric}_over_{control}_lo"] = ratio * np.exp(-Z95 * log_se)
+    results[f"{metric}_over_{control}_hi"] = ratio * np.exp(Z95 * log_se)
 
 
 def _versus_random(results):
@@ -155,33 +199,46 @@ def _versus_random(results):
     (outside the middle 95%); and n_random_matches. NaN (stands_out False) where there are no
     matches. A random graph is compared with its own cloud."""
     size = ["n_nodes", "n_edges", "r"]
-    random = results[results["category"] == "Random"].groupby(size)[list(MATCHED_METRICS)]
+    random = results[results["category"] == "Random"].groupby(size)[list(RATIO_METRICS)]
     # the SE of the mean comes from the spread across random graphs, which already holds their Monte Carlo noise
     cloud = pd.concat({"mean": random.mean(), "mean_se": random.sem(), "lo": random.quantile(0.025),
                        "hi": random.quantile(0.975)}, axis=1)
     cloud.columns = [f"{metric}_random_{stat}" for stat, metric in cloud.columns]
     cloud["n_random_matches"] = random.size()
     results = results.join(cloud, on=size)
-    # relative SE of the graph's own estimate: Katz's SE of log p for a proportion, SE / mean for a mean
-    relative_se = {"fixation_prob": np.sqrt((1 - results["fixation_prob"]) / results["n_fixed"]),
-                   "mean_fixation_time": results["mean_fixation_time_se"] / results["mean_fixation_time"]}
-    for metric in MATCHED_METRICS:
-        ratio = results[metric] / results[f"{metric}_random_mean"]
-        # delta method on log(ratio): the graph and the random mean are independent, so relative SEs add in quadrature
-        log_se = np.hypot(relative_se[metric], results[f"{metric}_random_mean_se"] / results[f"{metric}_random_mean"])
-        results[f"{metric}_over_random"] = ratio
-        results[f"{metric}_over_random_lo"] = ratio * np.exp(-Z95 * log_se)
-        results[f"{metric}_over_random_hi"] = ratio * np.exp(Z95 * log_se)
+    relative_se = _relative_se(results)
+    for metric in RATIO_METRICS:
+        mean = results[f"{metric}_random_mean"]
+        _add_ratio(results, metric, "random", mean, relative_se[metric], results[f"{metric}_random_mean_se"] / mean)
         results[f"{metric}_stands_out"] = ((results[metric] < results[f"{metric}_random_lo"])
                                            | (results[metric] > results[f"{metric}_random_hi"]))
     results["n_random_matches"] = results["n_random_matches"].fillna(0).astype(int)
     return results
 
 
+def _versus_controls(results):
+    """Compares each graph with the complete graph and the grid of the same N and r (CONTROLS, in any
+    loaded run): adds <metric>_over_complete and <metric>_over_grid with their 95% CIs, as for random.
+    NaN where the loaded runs have no such control."""
+    relative_se = pd.DataFrame(_relative_se(results))
+    for control in CONTROLS:
+        rows = results[(results["category"] == control) & ~results["is_directed"]].drop_duplicates(["hash", "r"])
+        if rows.duplicated(["n_nodes", "r"]).any():
+            raise ValueError(f"several {control} graphs share an N and r: which one is the control is ambiguous")
+        reference = pd.concat([rows[["n_nodes", "r", *RATIO_METRICS]],
+                               relative_se.loc[rows.index].add_suffix("_relative_se")], axis=1)
+        matched = results[["n_nodes", "r"]].join(reference.set_index(["n_nodes", "r"]), on=["n_nodes", "r"])
+        for metric in RATIO_METRICS:
+            _add_ratio(results, metric, control.lower(), matched[metric], relative_se[metric],
+                       matched[f"{metric}_relative_se"])
+    return results
+
+
 # Shown by the notebooks under every ratio figure with error bars; kept here so it changes with _versus_random
 RATIO_ERROR_NOTE = r"""
-**Error bars on a ratio against random.** The ratio is $z = x / y$: $x$ is the graph's estimate, $y$ the
-mean of the $M$ random graphs with the same N, E and r. The two are independent, since every graph's runs
+**Error bars on a ratio against a control.** The ratio is $z = x / y$: $x$ is the graph's estimate, $y$ the
+mean of the $M$ random graphs with the same N, E and r, or the complete graph's or the grid's estimate at the
+same N and r. The two are independent, since every graph's runs
 draw from their own seeds (`plan.cell_seed` hashes the graph in), so the covariance term is zero and the
 relative errors add in quadrature (first-order error propagation, the delta method):
 
@@ -192,7 +249,8 @@ $$\frac{\sigma_z}{z} = \sqrt{\left(\frac{\sigma_x}{x}\right)^2 + \left(\frac{\si
   time (the mean over fixed runs only).
 - $\sigma_y / y$, the error of the random mean: $\text{sd} / \sqrt{M}$ over $y$, with sd the spread of
   the $M$ random graphs' values. That spread already holds each random graph's Monte Carlo noise, so
-  their own errors are not added on top.
+  their own errors are not added on top. For the complete graph or the grid (one graph each), $\sigma_y / y$
+  is that graph's own Monte Carlo error, computed as for $x$.
 - The 95% interval is $z \cdot e^{\pm 1.96\, \sigma_z / z}$. $\sigma_z / z$ is the SE of $\ln z$, so
   this agrees with $z \pm 1.96\, \sigma_z$ to first order (a 2.9% half-width becomes +2.94% / -2.86%)
   and stays positive.
@@ -254,36 +312,45 @@ def _markers(df, marker_by):
     return dict(zip(values, MARKERS))
 
 
-def hover_scatter(df, x, y, hover=HOVER, marker_by=None):
-    """scatter() as an interactive plotly figure. Hovering a point shows the graph's name,
-    x, y, and the `hover` columns of df. Each point's customdata starts with its graph's hash,
-    so a selection in mo.ui.plotly (trace and index of each point) maps back to graphs."""
+def hover_scatter(df, x, y, size=None, hover=HOVER, marker_by=None):
+    """scatter() as an interactive plotly figure, one color per graph_type: a directed type has its
+    category's color and hollow markers. Hovering a point shows the graph's name, x, y, and the
+    `hover` columns of df. size names a column (e.g. n_nodes) that sets the marker area, linear in
+    its value. Each point's customdata starts with its graph's hash, so a selection in mo.ui.plotly
+    (trace and index of each point) maps back to graphs."""
     errors = {}
     for axis, col in (("x", x), ("y", y)):
         err = _error(df, col)
         if err is not None:
             df = df.assign(**{f"{axis}_below": err[0], f"{axis}_above": err[1]})
             errors.update({f"error_{axis}": f"{axis}_above", f"error_{axis}_minus": f"{axis}_below"})
-    background_first = sorted(df["category"].unique(), key=lambda c: c not in BACKGROUND)
+    types = df.drop_duplicates("graph_type").set_index("graph_type")
+    colors = types["category"].map(COLORS)
+    # alphabetical puts each directed type right after its undirected one
+    background_first = sorted(types.index, key=lambda graph_type: (graph_type not in BACKGROUND, graph_type))
     markers = _markers(df, marker_by)
-    fig = px.scatter(df, x=x, y=y, color="category", color_discrete_map=COLORS, symbol=marker_by,
-                     symbol_map={value: MARKERS[marker] for value, marker in markers.items()}, hover_name="name",
-                     hover_data=dict.fromkeys(hover, True), custom_data=["hash"], labels=LABELS,
-                     category_orders={"category": background_first}, template="simple_white",
+    fig = px.scatter(df, x=x, y=y, size=size, color="graph_type", color_discrete_map=colors.to_dict(),
+                     symbol=marker_by, symbol_map={value: MARKERS[marker] for value, marker in markers.items()},
+                     hover_name="name", hover_data=dict.fromkeys(hover, True), custom_data=["hash"], labels=LABELS,
+                     category_orders={"graph_type": background_first}, template="simple_white",
                      width=800, height=500, **errors)
 
     def style(trace):
-        category = trace.name.split(", ")[0]  # with marker_by, plotly names traces "<category>, <value>"
-        trace.update(showlegend=False, legendgroup=category)
-        if category in BACKGROUND:
+        graph_type = trace.name.split(", ")[0]  # with marker_by, plotly names traces "<graph_type>, <value>"
+        trace.update(showlegend=False, legendgroup=graph_type)
+        if graph_type in BACKGROUND:
             trace.update(marker_opacity=0.5, error_x_visible=False, error_y_visible=False)
+        if types.at[graph_type, "is_directed"]:  # without marker_by plotly leaves the symbol unset: a circle
+            trace.update(marker_symbol=f"{trace.marker.symbol or 'circle'}-open", marker_line_width=2)
 
-    # Plotly's legend would list every (category, value) pair: instead one entry per color and
-    # one per shape. Clicking a category hides all its points.
+    # Plotly's legend would list every (graph_type, value) pair: instead one entry per graph type and
+    # one per shape. Clicking a graph type hides all its points.
     fig.for_each_trace(style)
-    for category in background_first:
-        fig.add_scatter(x=[None], y=[None], mode="markers", marker_color=COLORS[category], name=category,
-                        legendgroup=category)
+    for graph_type in background_first:
+        marker = (dict(symbol="circle-open", line_width=2) if types.at[graph_type, "is_directed"]
+                  else dict(symbol="circle"))
+        fig.add_scatter(x=[None], y=[None], mode="markers", name=graph_type, legendgroup=graph_type,
+                        marker=dict(color=colors[graph_type], **marker))
     if marker_by:
         for value, marker in markers.items():
             fig.add_scatter(x=[None], y=[None], mode="markers", marker=dict(color="grey", symbol=MARKERS[marker]),
@@ -375,85 +442,96 @@ def heatmap(ax, df, x, y, by, title, scale):
     return grid
 
 
-def versus_random(results, directed):
-    """One row of panels per graph type against its random cloud: the random graphs with the
-    same N, E and r, drawn as their mean and middle 95% band (the question is whether a
-    graph falls outside the cloud, so its spread matters, not the SE of its mean). Panels:
-    fixation probability, the graph's fixation probability over the random mean, mean
-    fixation time, and the graph's time over the random mean (above 1 the graph fixes
-    slower). Takes results from load(). A type is drawn only at sizes with a cloud and needs
-    one graph per size; what is left out is printed. random_graph is undirected, so for a
-    directed type the cloud matches N and E but not the edge directions. Where theory.py has
-    a formula for the type, it is drawn as a thick pale red line behind everything else. theory.py
-    and the well-mixed line are Bd formulas, so a dB run gets neither."""
-    if results["r"].nunique() != 1:
-        raise ValueError(f"versus_random needs exactly one r value, got {sorted(results['r'].unique())}")
-    r = results["r"].iloc[0]
-    is_bd = results["update_rule"].iloc[0] == "Bd"
-    kind = "directed" if directed else "undirected"
-    graphs = results[(results["category"] != "Random") & (results["is_directed"] == directed)]
-    matched = graphs[graphs["n_random_matches"] > 0]
-    for name in sorted(set(graphs["name"]) - set(matched["name"])):
-        print(f"  no random graphs with its N and E, not drawn: {name}")
-    types = []
-    for category, part in matched.groupby("category"):
-        if part["n_nodes"].duplicated().any():
-            print(f"  several {category} graphs share one N, not drawn (a shape sweep, not a size sweep)")
+def graph_vs_control(results, metric="fixation_prob"):
+    """Plotly figure, one column of panels per control and one row per r: each graph type's metric over the mean
+    of its random graphs ensemble (same N, E and r), over the complete graph and over the grid (same N and r),
+    against N, one line per graph type in its category's color, dashed if directed. Above 1 the graph fixes more
+    often (or slower) than the control. Error bars: the ratio's 95% CI; in the random graphs ensemble column the
+    band is the graph over the ensemble's middle 95% (see _ratio_line). Every panel shares one y axis, log only where the ratios
+    span more than 100x. Hovering a point shows its graph, N, E and ratio; a click on a legend entry hides that
+    graph type in every panel. Takes results from load(). A type needs one graph per N and r; what is left out
+    is printed. A control is not drawn over itself. The controls are undirected, so for a directed type they
+    match N (and E) but not the edge directions."""
+    graphs = results[results["category"] != "Random"]
+    sized = []
+    for graph_type, part in graphs.groupby("graph_type"):
+        if part.duplicated(["n_nodes", "r"]).any():
+            print(f"  several {graph_type} graphs share one N, not drawn (a shape sweep, not a size sweep)")
         else:
-            types.append((category, part.sort_values("n_nodes")))
-    if not types:
-        raise ValueError(f"no {kind} graph type has random graphs of its N and E")
+            sized.append(graph_type)
+    if not sized:
+        raise ValueError("no graph type has one graph per N")
+    graphs = graphs[graphs["graph_type"].isin(sized)].sort_values("n_nodes")
+    kinds = graphs.drop_duplicates("graph_type").set_index("graph_type")
+    types = sorted(kinds.index, key=lambda graph_type: (list(COLORS).index(kinds.at[graph_type, "category"]),
+                                                        kinds.at[graph_type, "is_directed"]))
+    r_values = sorted(graphs["r"].unique())
+    quantity = {"fixation_prob": "fixation probability", "mean_fixation_time": "mean fixation time",
+                "absorption_time": "mean absorption time"}[metric]
+    # short: with the legend on the right a column is about 225 px wide in a notebook, and longer titles overlap
+    columns = {"random": "random graphs ensemble (mean)", "complete": "complete graph", "grid": "grid"}
+    not_itself = {control: graphs[graphs["category"].str.lower() != control] for control in columns}
 
-    # one x axis for the figure and one y axis per column, so the types compare at a glance
-    fig, axes = plt.subplots(len(types), 4, figsize=(22, 4.6 * len(types)), squeeze=False, sharex=True,
-                             sharey="col", layout="constrained")
-    for (category, part), (ax_prob, ax_prob_ratio, ax_time, ax_time_ratio) in zip(types, axes):
-        n = part["n_nodes"]
-        color = COLORS[category]
-        theory = pd.DataFrame([fixation(factory, directed, size, r) for factory, size in zip(part["factory"], n)],
-                              columns=list(MATCHED_METRICS), index=part.index)
-        prob_formula, time_formula = formulas(part["factory"].iloc[0], directed)
-        for ax, y, formula in ((ax_time, "mean_fixation_time", time_formula),
-                               (ax_prob, "fixation_prob", prob_formula)):
-            ax.fill_between(n, part[f"{y}_random_lo"], part[f"{y}_random_hi"], color=COLORS["Random"], alpha=0.3,
-                            lw=0)
-            ax.plot(n, part[f"{y}_random_mean"], "o-", ms=4, color=COLORS["Random"], label="random, same N and E")
-            ax.errorbar(n, part[y], yerr=_error(part, y), fmt="o-", ms=5, capsize=2, color=color, label=category,
-                        zorder=3)
-            if formula and is_bd:
-                theory_line, = ax.plot(n, theory[y], color="red", lw=6, alpha=0.3, zorder=1,
-                                       label=f"theory formula: {formula}")
-                if ax is ax_time:  # only the formula here, the other entries are in the probability panel's legend
-                    ax.legend(handles=[theory_line], frameon=False, fontsize=9)
-        if is_bd:  # Moran's well-mixed formula, the baseline an amplifier beats and a suppressor misses
-            well_mixed_prob, well_mixed_time = np.array([complete(size, r) for size in n]).T
-            ax_prob.plot(n, well_mixed_prob, "--", color="0.2", lw=1, label="well-mixed")
-            ax_time.plot(n, well_mixed_time, "--", color="0.2", lw=1, label="well-mixed")
-        for ax, y in ((ax_prob_ratio, "fixation_prob"), (ax_time_ratio, "mean_fixation_time")):
-            _ratio_line(ax, part, y, color)
-            ax.axhline(1, color="0.2", ls="--", lw=1)
-            ax.set(xscale="log", ylabel=LABELS[f"{y}_over_random"])
-        ax_time.set(xscale="log", yscale="log", ylabel=LABELS["mean_fixation_time"], title="mean fixation time")
-        ax_prob.set(xscale="log", ylabel=LABELS["fixation_prob"], title=f"{category} ({kind}): fixation probability")
-        ax_time_ratio.set(yscale="log", title="mean fixation time / random")
-        ax_prob_ratio.set(title="fixation probability / random")
-        for ax in (ax_prob, ax_time, ax_time_ratio, ax_prob_ratio):
-            ax.set_xlabel("N")
-        ax_prob.legend(frameon=False, fontsize=9)
-    fig.suptitle(f"Each {kind} graph type against random graphs of the same N and E (bands: their middle 95%), r = {r}")
-    return stamp(fig, results)
+    fig = make_subplots(rows=len(r_values), cols=len(columns), shared_xaxes=True, shared_yaxes="all",
+                        subplot_titles=list(columns.values()), horizontal_spacing=0.03, vertical_spacing=0.08)
+    fig.update_annotations(font_size=13)  # the column titles, the only annotations so far
+    in_legend = set()
+    for row, r in enumerate(r_values, start=1):
+        for col, control in enumerate(columns, start=1):
+            ratio = f"{metric}_over_{control}"
+            at_r = not_itself[control][not_itself[control]["r"] == r]
+            if at_r[ratio].isna().all():
+                fig.add_annotation(text="no such control in these runs", x=0.5, y=0.5, xref="x domain",
+                                   yref="y domain", showarrow=False, font_color="grey", row=row, col=col)
+            for graph_type in types:
+                part = at_r[at_r["graph_type"] == graph_type]
+                color = COLORS[kinds.at[graph_type, "category"]]
+                if control == "random":  # band: the graph over its random graphs' 97.5% and 2.5% points
+                    band = "rgba({:.0f},{:.0f},{:.0f},0.15)".format(*(255 * c for c in to_rgb(color)))
+                    for bound, fill in (("hi", "none"), ("lo", "tonexty")):
+                        fig.add_scatter(x=part["n_nodes"], y=part[metric] / part[f"{metric}_random_{bound}"],
+                                        mode="lines", line_width=0, fill=fill, fillcolor=band, hoverinfo="skip",
+                                        legendgroup=graph_type, showlegend=False, row=row, col=col)
+                below, above = _error(part, ratio)
+                fig.add_scatter(
+                    x=part["n_nodes"], y=part[ratio], mode="lines+markers", name=graph_type, legendgroup=graph_type,
+                    showlegend=graph_type not in in_legend,
+                    line=dict(color=color, dash="dash" if kinds.at[graph_type, "is_directed"] else "solid"),
+                    error_y=dict(type="data", array=above, arrayminus=below, thickness=1, width=3),
+                    customdata=part[["name", "n_edges", f"{ratio}_lo", f"{ratio}_hi"]].to_numpy(),
+                    hovertemplate="%{customdata[0]}<br>N = %{x}, E = %{customdata[1]}<br>%{y:.3f} "
+                                  "(95% CI %{customdata[2]:.3f} to %{customdata[3]:.3f})", row=row, col=col)
+                in_legend.add(graph_type)
+        fig.update_yaxes(title_text=f"r = {r:g}<br>{quantity} / control", row=row, col=1)
+    fig.add_hline(y=1, line_dash="dash", line_color="#333", line_width=1, row="all", col="all")
+    fig.update_xaxes(type=_scale(graphs["n_nodes"].to_numpy()))
+    fig.update_xaxes(title_text="N", row=len(r_values))
+    fig.update_yaxes(type=_scale(np.concatenate([not_itself[control][f"{metric}_over_{control}"].to_numpy()
+                                                 for control in columns])))
+    fig.update_layout(title=f"{quantity.capitalize()} over each control, {results['update_rule'].iloc[0]}, "
+                            f"r = {', '.join(f'{r:g}' for r in r_values)}",
+                      template="simple_white", height=150 + 400 * len(r_values))
+    stamp(fig, results).layout.annotations[-1].yshift = 24  # the stamp, above the third column's title
+    return fig
 
 
-def _ratio_line(ax, part, y, color, label=None, ls="-"):
-    """part's y over its random mean against N, part being one graph per N sorted by N. The band is
-    the graph over its cloud's 97.5% and 2.5% points: where it excludes 1, the graph falls outside
-    the middle 95% of its random graphs. The error bars are the ratio's 95% CI: whether the graph
-    differs from the random mean."""
+def _scale(values):
+    """'log' if the positive values span more than two orders of magnitude, else 'linear': the rule for every axis."""
+    values = values[np.isfinite(values) & (values > 0)]
+    return "log" if values.size and values.max() > 100 * values.min() else "linear"
+
+
+def _ratio_line(ax, part, y, color, label=None, ls="-", control="random", band_alpha=0.3):
+    """part's y over a control against N, part being one graph per N sorted by N. The error bars are the
+    ratio's 95% CI: whether the graph differs from the control. Against random, the band is the graph over
+    its cloud's 97.5% and 2.5% points: where it excludes 1, the graph falls outside the middle 95% of its
+    random graphs."""
     n = part["n_nodes"]
-    ax.fill_between(n, part[y] / part[f"{y}_random_hi"], part[y] / part[f"{y}_random_lo"], color=color, alpha=0.3,
-                    lw=0)
-    ax.errorbar(n, part[f"{y}_over_random"], yerr=_error(part, f"{y}_over_random"), fmt="o", ls=ls, ms=5, capsize=2,
-                color=color, label=label)
+    if control == "random":
+        ax.fill_between(n, part[y] / part[f"{y}_random_hi"], part[y] / part[f"{y}_random_lo"], color=color,
+                        alpha=band_alpha, lw=0)
+    ratio = f"{y}_over_{control}"
+    ax.errorbar(n, part[ratio], yerr=_error(part, ratio), fmt="o", ls=ls, ms=5, capsize=2, color=color, label=label)
 
 
 def size_sweep_versus_random(results):

@@ -56,7 +56,8 @@ def _(mo):
     mo.md("""
     ## Configuration
 
-    The only cell to edit. The dropdown picks a run or its dB twin, at one size or across sizes. One run at a time: `load` refuses to mix Bd and dB runs.
+    The only cell to edit. The dropdown picks the run or its dB twin. One run at a time: `load` refuses to mix Bd and
+    dB runs.
     """)
     return
 
@@ -64,8 +65,7 @@ def _(mo):
 @app.cell
 def _(mo):
     run_choice = mo.ui.dropdown(
-        ["2026-11-25-asymmetric-lungs-size-sweep-stage-two", "2026-11-25-asymmetric-lungs-size-sweep-dB-stage-two",
-         "2026-11-18-asymmetric-lungs", "2026-11-18-asymmetric-lungs-dB"],
+        ["2026-11-25-asymmetric-lungs-size-sweep-stage-two", "2026-11-25-asymmetric-lungs-size-sweep-dB-stage-two"],
         value="2026-11-25-asymmetric-lungs-size-sweep-stage-two", label="run")
     run_choice
     return (run_choice,)
@@ -124,8 +124,8 @@ def _(RATIO_ERROR_NOTE, mo):
     Several kwarg values can build the same graph; the duplicates are dropped, so each point is
     the first value that built its graph (see the `graphs` warning in the verification report).
 
-    Dashed line: the human lung, `flow_ratio` = 0.326. In 2026-11-18-asymmetric-lungs it builds
-    the same tree as 0.32, so that point (N = 33) is the human tree.
+    Dashed line: the human lung, `flow_ratio` = 0.326. Its trees and the symmetric ones (0.5, the
+    mammalian lung) are in 2026-11-25-respiratory-size-sweep, not in this run.
     """), mo.callout(mo.md(RATIO_ERROR_NOTE), kind="info")])
     return
 
@@ -157,7 +157,7 @@ def _(RATIO_ERROR_NOTE, mo):
 
     - **Left:** fixation probability and mean fixation time (given fixation).
     - **Right:** the same divided by the mean random tree with the same N and E
-      (`*_over_random` from `load`), as in `versus_random`. Above 1 the lung fixes more often
+      (`*_over_random` from `load`), as in `graph_vs_control`. Above 1 the lung fixes more often
       (top) or slower (bottom) than random. Grey here is each random tree over that same mean:
       the spread a lung has to leave to stand out.
 
@@ -213,18 +213,17 @@ def _(mo):
       are equally strong).
 
     Grey: a `flow_ratio` that built the same tree as a smaller one at that size, dropped as a
-    duplicate. Boxed column: the human lung.
+    duplicate. The human lung (0.326) is not a column here: its trees are in
+    2026-11-25-respiratory-size-sweep.
     """)
     return
 
 
 @app.cell
-def _(HUMAN_FLOW_RATIO, R_VALUES, heatmap, lungs, panels, plt, stamp):
+def _(R_VALUES, heatmap, lungs, panels, plt, stamp):
     _fig, _axes = plt.subplots(2, 2, figsize=(16, 9), layout="constrained")
     for _ax, (_y, _label, _yscale) in zip(_axes.flat, panels):
-        _grid = heatmap(_ax, lungs, "flow_ratio", _y, "target N", _label, _yscale)
-        _human_column = _grid.columns.get_loc(HUMAN_FLOW_RATIO)
-        _ax.add_patch(plt.Rectangle((_human_column - 0.5, -0.5), 1, len(_grid), fill=False, lw=1.5))
+        heatmap(_ax, lungs, "flow_ratio", _y, "target N", _label, _yscale)
         _ax.tick_params(axis="x", labelrotation=45)
     _fig.suptitle(f"Asymmetric lungs over target N and flow_ratio, r = {R_VALUES}")
     stamp(_fig, lungs)
