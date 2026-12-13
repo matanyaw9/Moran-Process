@@ -72,6 +72,19 @@ def test_main_figures_draw(pilot_and_stage_two):
     plots.graph_vs_control(results, metric="mean_fixation_time")
 
 
+def test_rules_vs_control_draws_a_line_per_rule_from_db_to_bd_then_link(pilot_and_stage_two):
+    pilot, _ = pilot_and_stage_two
+    results, _ = plots.load([pilot])
+    at_2 = results[results["r"] == 2.0]
+    # the same table under three rule names stands in for three loads, one per rule
+    rules = pd.concat([at_2, at_2.assign(update_rule="link", engine="rust-skip"), at_2.assign(update_rule="mixed:0.5")])
+    fig = plots.rules_vs_control(rules, metric="mean_fixation_time")
+    assert [trace.name for trace in fig.data if trace.showlegend] == ["mixed:0.5 · rust", "Bd · rust",
+                                                                       "link · rust-skip"]
+    with pytest.raises(ValueError, match="one r at a time"):
+        plots.rules_vs_control(results)
+
+
 def test_time_violins_read_fixed_histograms(pilot_and_stage_two):
     pilot, _ = pilot_and_stage_two
     results, hists = plots.load([pilot])

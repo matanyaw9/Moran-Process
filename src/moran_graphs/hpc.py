@@ -364,7 +364,7 @@ def dispatcher(plan, local=False, workers_alive=None, zoo_only=False):
             if name in todo:
                 if pilot:  # n from the pilot's report; saved already if the plan was launched before
                     pilot_run = load_run(pilot)
-                    save_run(stage_two_run(pilot_run, load_report(pilot)["results"], name,
+                    save_run(stage_two_run(pilot_run, load_report(pilot, ["results"])["results"], name,
                                            pilot_run["seed"] + STAGE_TWO_SEED_OFFSET))
                 # the run's own record of who served it and with which code (print_run, print_run_report)
                 _record_submission(run_dir(name), {**_submissions(directory)[-1], "time": time.time(), "plan": plan})
@@ -1014,14 +1014,15 @@ def _speed(blocks):
             "block_seconds_p10_p50_p90_max": np.percentile(seconds, [10, 50, 90, 100]).round(2).tolist()}
 
 
-def load_report(name):
-    """A finished run's report. Raises if finalize has not written it."""
+def load_report(name, tables=("results", "nodes", "histograms", "blocks")):
+    """A finished run's report, with only the tables asked for: nodes alone is ~200 MB in RAM for a size sweep
+    run. Raises if finalize has not written it."""
     report = run_dir(name) / "report"
     if not (report / "verification.json").exists():
         raise FileNotFoundError(f"no report in {report}: python -m moran_graphs.hpc finalize {name}")
     return {"verification": json.loads((report / "verification.json").read_text()),
             "speed": json.loads((report / "speed.json").read_text()),
-            **{table: pd.read_parquet(report / f"{table}.parquet") for table in ("results", "nodes", "histograms", "blocks")}}
+            **{table: pd.read_parquet(report / f"{table}.parquet") for table in tables}}
 
 
 def main():

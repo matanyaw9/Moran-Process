@@ -109,7 +109,7 @@ def print_run_report(name):
     """How the run went: what you waited, CPU time, block lengths, how many workers got work, and
     the tail. Block seconds are the worker's time on the block (simulating and summing), so the
     start of a block is approximated as its arrival minus its seconds."""
-    report = load_report(name)
+    report = load_report(name, ["blocks"])
     blocks, speed = report["blocks"], report["speed"]
     submissions = json.loads((run_dir(name) / "submissions.json").read_text())
     requested = sum(sub["n_workers"] for sub in submissions)
@@ -136,16 +136,16 @@ def print_run_report(name):
 
 
 def load(runs):
-    """results and histograms of every run, with `run`, `update_rule`, `graph_type` and `absorption_time` columns
-    and the comparison with matched random graphs and with the controls (see _versus_random, _versus_controls).
+    """results and histograms of every run, with `run`, `update_rule`, `engine`, `graph_type` and `absorption_time`
+    columns and the comparison with matched random graphs and with the controls (see _versus_random, _versus_controls).
     graph_type is the category, with
     " (directed)" added for a directed graph: a type of its own in figures that list types. Raises if
     a run has not been finalized, or if the runs mix update rules: their random graphs would pool into
     one reference."""
     results, hists = [], []
     for name in runs:
-        report = load_report(name)
-        results.append(report["results"].assign(run=name, update_rule=load_run(name)["update_rule"]))
+        report, run = load_report(name, ["results", "histograms"]), load_run(name)
+        results.append(report["results"].assign(run=name, update_rule=run["update_rule"], engine=run["engine"]))
         hists.append(report["histograms"].assign(run=name))
     results = pd.concat(results, ignore_index=True)
     results["graph_type"] = results["category"].where(~results["is_directed"], results["category"] + " (directed)")
@@ -508,9 +508,98 @@ def graph_vs_control(results, metric="fixation_prob"):
     fig.update_xaxes(title_text="N", row=len(r_values))
     fig.update_yaxes(type=_scale(np.concatenate([not_itself[control][f"{metric}_over_{control}"].to_numpy()
                                                  for control in columns])))
-    fig.update_layout(title=f"{quantity.capitalize()} over each control, {results['update_rule'].iloc[0]}, "
+    engines = ", ".join(sorted(results["engine"].unique()))
+    fig.update_layout(title=f"{quantity.capitalize()} over each control, {results['update_rule'].iloc[0]} · {engines}, "
                             f"r = {', '.join(f'{r:g}' for r in r_values)}",
                       template="simple_white", height=150 + 400 * len(r_values))
+    stamp(fig, results).layout.annotations[-1].yshift = 24  # the stamp, above the third column's title
+    return fig
+
+
+def _bd_share(update_rule):
+    """Where a rule sits between dB (0) and Bd (1): mixed:q at its share q of Bd steps; None for link."""
+    shares = {"dB": 0.0, "Bd": 1.0, "link": None}
+    return shares[update_rule] if update_rule in shares else float(update_rule.removeprefix("mixed:"))
+
+
+def rule_order(update_rule):
+    """Sort key of an update rule: dB, the mixes by their share of Bd steps, Bd, then link."""
+    share = _bd_share(update_rule)
+    return share is None, share or 0
+
+
+def _rule_line(update_rule):
+    """Plotly line of a rule: dB to Bd on one scale between RULE_STYLE's two colors, mixed:q at its Bd share q, so
+    the mixes read as steps from one rule to the other; link off that scale, blue and dotted."""
+    share = _bd_share(update_rule)
+    if share is None:
+        return dict(color="#0072B2", dash="dot")
+    db_color, bd_color = (np.array(to_rgb(RULE_STYLE[rule]["color"])) for rule in ("dB", "Bd"))
+    return dict(color="rgb({:.0f},{:.0f},{:.0f})".format(*255 * ((1 - share) * db_color + share * bd_color)))
+
+
+def rules_vs_control(results, metric="fixation_prob"):
+    """Plotly figure at one r, one row of panels per graph type and one column per control (as in
+    graph_vs_control): the type's metric over each control against N, one line per update rule and engine, named
+    "rule · engine" and colored by rule (_rule_line). Takes several batches' load() results concatenated: load()
+    computes each rule's ratios against that rule's own random graphs, so rules never share a reference. Error
+    bars: the ratio's 95% CI (no ensemble band: one per line would hide the lines). Each row has its own y axis, log
+    only where its ratios span more than 100x. A type needs one graph per N on each line; what is left out is
+    printed. A click on a legend entry hides that line in every panel."""
+    if results["r"].nunique() != 1:
+        raise ValueError(f"one r at a time, got r = {sorted(results['r'].unique())}")
+    graphs = results[results["category"] != "Random"]
+    sized = []
+    for graph_type, part in graphs.groupby("graph_type"):
+        if part.duplicated(["n_nodes", "update_rule", "engine"]).any():
+            print(f"  several {graph_type} graphs share one N under one rule and engine, not drawn (a shape sweep)")
+        else:
+            sized.append(graph_type)
+    if not sized:
+        raise ValueError("no graph type has one graph per N")
+    graphs = graphs[graphs["graph_type"].isin(sized)].sort_values("n_nodes")
+    kinds = graphs.drop_duplicates("graph_type").set_index("graph_type")
+    types = sorted(kinds.index, key=lambda graph_type: (list(COLORS).index(kinds.at[graph_type, "category"]),
+                                                        kinds.at[graph_type, "is_directed"]))
+    lines = sorted(graphs[["update_rule", "engine"]].drop_duplicates().itertuples(index=False),
+                   key=lambda line: (*rule_order(line.update_rule), line.engine))
+    quantity = {"fixation_prob": "fixation probability", "mean_fixation_time": "mean fixation time",
+                "absorption_time": "mean absorption time"}[metric]
+    columns = {"random": "random graphs ensemble (mean)", "complete": "complete graph", "grid": "grid"}
+
+    fig = make_subplots(rows=len(types), cols=len(columns), shared_xaxes=True, shared_yaxes=True,
+                        subplot_titles=list(columns.values()), horizontal_spacing=0.03, vertical_spacing=0.03)
+    fig.update_annotations(font_size=13)  # the column titles, the only annotations so far
+    in_legend = set()
+    for row, graph_type in enumerate(types, start=1):
+        of_type = graphs[graphs["graph_type"] == graph_type]
+        for col, control in enumerate(columns, start=1):
+            ratio = f"{metric}_over_{control}"
+            if kinds.at[graph_type, "category"].lower() == control:  # a control is not drawn over itself
+                continue
+            if of_type[ratio].isna().all():
+                fig.add_annotation(text="no such control in these runs", x=0.5, y=0.5, xref="x domain",
+                                   yref="y domain", showarrow=False, font_color="grey", row=row, col=col)
+            for rule, engine in lines:
+                part = of_type[(of_type["update_rule"] == rule) & (of_type["engine"] == engine)]
+                name = f"{rule} · {engine}"
+                below, above = _error(part, ratio)
+                fig.add_scatter(
+                    x=part["n_nodes"], y=part[ratio], mode="lines+markers", name=name, legendgroup=name,
+                    showlegend=name not in in_legend, line=_rule_line(rule),
+                    error_y=dict(type="data", array=above, arrayminus=below, thickness=1, width=3),
+                    customdata=part[["name", "n_edges", f"{ratio}_lo", f"{ratio}_hi"]].to_numpy(),
+                    hovertemplate="%{customdata[0]}<br>N = %{x}, E = %{customdata[1]}<br>%{y:.3f} "
+                                  "(95% CI %{customdata[2]:.3f} to %{customdata[3]:.3f})", row=row, col=col)
+                in_legend.add(name)
+        fig.update_yaxes(type=_scale(of_type[[f"{metric}_over_{control}" for control in columns]].to_numpy().ravel()),
+                         row=row)
+        fig.update_yaxes(title_text=f"{graph_type}<br>/ control", row=row, col=1)
+    fig.add_hline(y=1, line_dash="dash", line_color="#333", line_width=1, row="all", col="all")
+    fig.update_xaxes(type=_scale(graphs["n_nodes"].to_numpy()))
+    fig.update_xaxes(title_text="N", row=len(types))
+    fig.update_layout(title=f"{quantity.capitalize()} over each control, by update rule, r = {results['r'].iloc[0]:g}",
+                      template="simple_white", height=150 + 260 * len(types))
     stamp(fig, results).layout.annotations[-1].yshift = 24  # the stamp, above the third column's title
     return fig
 
@@ -973,7 +1062,7 @@ def pilot_agreement(results):
     if stage_two.empty:
         print("no stage-two run loaded (no pilot in any run.json), pilot_agreement draws nothing")
         return None
-    pilot = pd.concat([load_report(p)["results"] for p in set(pilots.values()) - {None}])
+    pilot = pd.concat([load_report(p, ["results"])["results"] for p in set(pilots.values()) - {None}])
     both = stage_two.merge(pilot, on=["hash", "r"], suffixes=("", "_pilot"), validate="one_to_one")
     for suffix in ("", "_pilot"):
         p = both[f"fixation_prob{suffix}"]
