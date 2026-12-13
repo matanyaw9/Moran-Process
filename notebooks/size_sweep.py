@@ -27,7 +27,8 @@ def _(mo):
     batches never pool them. The list opens on every batch of the newest zoo; add or drop any.
     Each figure is drawn once per batch, under its name, except "Update rules side by side", which
     puts every chosen batch of a zoo in one figure. The graph types are those of the chosen
-    batches, all ticked but the directed mammalian lung, asymmetric lung, fish gill and line. Every
+    batches, all ticked but the directed mammalian lung, asymmetric lung, fish gill and line; the switch
+    beside them draws each graph type small (N about 16) above the figures with a line per type. Every
     figure shows the one r picked below, except fixation probability against r and the table. The
     random graphs are always kept, as the reference every graph type is compared to (a click on
     "Random" in a plotly legend hides them).
@@ -90,8 +91,18 @@ def _(COLORS, all_results, mo):
     _unticked = {"Mammalian lung (directed)", "Asymmetric lung (directed)", "Fish gill (directed)", "Line (directed)"}
     type_choice = mo.ui.multiselect(_types, value=[graph_type for graph_type in _types if graph_type not in _unticked],
                                     label="graph types")
-    type_choice
-    return (type_choice,)
+    thumbnails_switch = mo.ui.switch(value=True, label="graph thumbnails above the figures")
+    mo.hstack([type_choice, thumbnails_switch], justify="start")
+    return thumbnails_switch, type_choice
+
+
+@app.cell
+def _(mo, thumbnails_switch, type_thumbnails):
+    def with_thumbnails(results, figure):
+        """figure under a small drawing of each graph type in results (N about 16), when the switch is on."""
+        return mo.vstack([type_thumbnails(results), figure]) if thumbnails_switch.value else figure
+
+    return (with_thumbnails,)
 
 
 @app.cell
@@ -164,11 +175,12 @@ def _(mo, results):
 
 
 @app.cell
-def _(mo, results, rules_metric_choice, rules_r_choice, rules_vs_control):
+def _(mo, results, rules_metric_choice, rules_r_choice, rules_vs_control, with_thumbnails):
     # One figure per zoo with two or more chosen batches; every batch is also drawn on its own below
     _figures = [item for zoo, part in results[results["r"] == rules_r_choice.value].groupby("zoo", sort=False)
                 if part["batch"].nunique() > 1
-                for item in (mo.md(f"### {zoo}"), rules_vs_control(part, rules_metric_choice.value))]
+                for item in (mo.md(f"### {zoo}"),
+                             with_thumbnails(part, rules_vs_control(part, rules_metric_choice.value)))]
     mo.vstack(_figures) if _figures else mo.md("*Choose two or more batches of one zoo to compare them here.*")
 
 
@@ -199,7 +211,7 @@ def _(RATIO_ERROR_NOTE, control_r_choice, mo):
 
 
 @app.cell
-def _(graph_vs_control, mo):
+def _(graph_vs_control, mo, with_thumbnails):
     _animals = ["Mammalian lung", "Asymmetric lung", "Avian lung", "Fish gill"]  # the rest are classical graphs
 
     def control_figures(results, metric):
@@ -211,7 +223,7 @@ def _(graph_vs_control, mo):
             if not part.empty:
                 fig = graph_vs_control(part, metric)
                 fig.update_layout(title=f"{'Animal' if animal else 'Non-animal'} graphs. {fig.layout.title.text}")
-                figures.append(fig)
+                figures.append(with_thumbnails(part, fig))
         return mo.vstack(figures)
 
     return (control_figures,)
@@ -403,7 +415,7 @@ def _():
     from moran_graphs.plan import DATA_ROOT, load_run
     from moran_graphs.plots import (COLORS, PROPERTIES, RATIO_ERROR_NOTE, graph_gallery, graph_vs_control,
                                     hover_scatter, load, property_grid, rule_order, rules_vs_control,
-                                    time_violins)
+                                    time_violins, type_thumbnails)
 
     return (
         COLORS,
@@ -422,6 +434,7 @@ def _():
         rule_order,
         rules_vs_control,
         time_violins,
+        type_thumbnails,
     )
 
 

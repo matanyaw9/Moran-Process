@@ -377,6 +377,25 @@ def graph_gallery(rows, n_cols=6):
     return fig
 
 
+def type_thumbnails(results, n_nodes=16, n_cols=8):
+    """A small drawing of each graph type in results (random graphs left out), in graph_vs_control's order: the
+    type's graph with N closest to n_nodes (the smaller on a tie), in its category's color, titled with its type
+    and N. A visual legend for the figures that draw one line per graph type."""
+    graphs = results[results["category"] != "Random"]
+    picks = (graphs.assign(distance=(graphs["n_nodes"] - n_nodes).abs()).sort_values(["distance", "n_nodes"])
+             .drop_duplicates("graph_type"))
+    picks = picks.sort_values(["category", "is_directed"], key=lambda column: column.map(list(COLORS).index)
+                              if column.name == "category" else column)
+    n_rows = -(-len(picks) // n_cols)
+    fig, axes = plt.subplots(n_rows, n_cols, figsize=(1.4 * n_cols, 1.5 * n_rows), squeeze=False, layout="constrained")
+    for ax, (_, row) in zip(axes.flat, picks.iterrows()):
+        _draw(ax, row, COLORS[row["category"]], node_size=10)
+        ax.set_title(f"{row['graph_type']}\nN = {row['n_nodes']}", fontsize=8, color=COLORS[row["category"]])
+    for ax in axes.flat[len(picks):]:
+        ax.set_axis_off()
+    return fig
+
+
 def sweep(ax, df, category, kwarg, y):
     """y of one category's graphs against a kwarg of their recipe, colored by N (a sweep
     can change it). At each graph's x, a grey bar spans the middle 95% of its random
