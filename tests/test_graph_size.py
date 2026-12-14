@@ -22,7 +22,7 @@ SHAPES = [
     *[("mammalian_lung_graph", {"depth": d, "branching_factor": b}) for b in (1, 2, 3) for d in (1, 4)],
     ("mammalian_lung_graph", {"depth": 4}),
     *[("avian_graph", {"n_parabronchi": n, "l_parabronchi": l}) for n in (1, 2, 7) for l in (1, 4)],
-    *[("fish_graph", {"n_rods": r, "l_rod": l, "fillaments": f}) for r in (1, 3) for l in (1, 3) for f in (0, 1, 2, 5)],
+    *[("fish_graph", {"n_rods": r, "l_rod": l, "lamellae": f}) for r in (1, 3) for l in (1, 3) for f in (0, 1, 2, 5)],
     ("fish_graph", {"n_rods": 3, "l_rod": 3}),
     *[("asymmetric_lung_graph", {"flow_ratio": f, "n_nodes": n}) for f in (0.05, 0.326, 0.5) for n in (15, 31, 255)],
     *[("asymmetric_lung_graph", {"flow_ratio": f, "cutoff_diameter": 1.0}) for f in (0.1, 0.5)],
