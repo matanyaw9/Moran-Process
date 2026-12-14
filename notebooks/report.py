@@ -1,6 +1,6 @@
 import marimo
 
-__generated_with = "0.25.2"
+__generated_with = "0.26.1"
 app = marimo.App(width="medium")
 
 
@@ -13,7 +13,6 @@ def _(mo):
     whether n was enough. Reads only the report written by `hpc finalize`; nothing here
     simulates. The science figures live in the notebook of the run's family.
     """)
-    return
 
 
 @app.cell
@@ -22,33 +21,17 @@ def _(DATA_ROOT, load_run, mo):
     # out once their stage two is done: its report compares the two (pilot agreement).
     _finished = sorted(p.parent.parent.name for p in (DATA_ROOT / "runs").glob("*/report/verification.json"))
     _pilots = {load_run(name).get("pilot") for name in _finished}
-    _runs = [name for name in _finished if name not in _pilots]
-    run = mo.ui.dropdown(_runs, value=_runs[-1], label="run")
+    runs = [name for name in _finished if name not in _pilots]
+    run = mo.ui.dropdown(runs, value=runs[-1], label="run")
     run
-    return (run,)
+    return run, runs
 
 
 @app.cell
 def _(load, load_report, run):
-    report = load_report(run.value)
+    report = load_report(run.value, ["blocks"])
     results, _hists = load([run.value])
     return report, results
-
-
-@app.cell
-def _(mo):
-    mo.md("""
-    ## What ran
-
-    Settings, zoo recipes, submissions, graphs built, then the verification report.
-    """)
-    return
-
-
-@app.cell
-def _(print_run, run):
-    print_run(run.value)
-    return
 
 
 @app.cell
@@ -59,13 +42,41 @@ def _(mo):
     Your wait from submission to the finished report, CPU time, block lengths, how many
     workers got work, and the tail.
     """)
-    return
 
 
 @app.cell
 def _(print_run_report, run):
     print_run_report(run.value)
-    return
+
+
+@app.cell
+def _(mo, runs):
+    together = mo.ui.multiselect(runs, label="runs launched together")
+    mo.vstack([mo.md("""
+    Runs you launched together: your wait from submission to the report and the CPU hours
+    simulating, of each run and in total (the earliest submission to the last report). A run
+    its plan's dispatcher served waits from the plan's first launch; a stage two counts its pilot.
+    """), together])
+    return (together,)
+
+
+@app.cell
+def _(together, wait_and_cpu):
+    wait_and_cpu(together.value) if together.value else None
+
+
+@app.cell
+def _(mo):
+    mo.md("""
+    ## What ran
+
+    Settings, zoo recipes, submissions, graphs built, then the verification report.
+    """)
+
+
+@app.cell
+def _(print_run, run):
+    print_run(run.value)
 
 
 @app.cell
@@ -73,14 +84,14 @@ def _(plt, report, results, stamp):
     _blocks = report["blocks"].assign(started=lambda d: d["received"] - d["seconds"])
     _fig, (_ax_workers, _ax_durations) = plt.subplots(1, 2, figsize=(13, 4), layout="constrained")
     _t0 = _blocks["started"].min()
-    for _k, (_worker, _part) in enumerate(_blocks.groupby("worker")):
-        _ax_workers.barh(_k, _part["seconds"], left=_part["started"] - _t0, height=0.8, color="#2a78d6")
+    # one line per block, all in one LineCollection: a bar each is tens of thousands of patches in a big run
+    _ax_workers.hlines(_blocks["worker"].astype("category").cat.codes, _blocks["started"] - _t0,
+                       _blocks["received"] - _t0, color="#2a78d6")
     _ax_workers.set(xlabel="seconds since the first block started", ylabel="worker",
                     title="Blocks per worker (gaps are idle time)")
     _ax_durations.hist(_blocks["seconds"], bins=30, color="#2a78d6")
     _ax_durations.set(xlabel="block time in simulate (s)", ylabel="blocks", title="Block durations (aim: 60 s)")
     stamp(_fig, results)
-    return
 
 
 @app.cell
@@ -95,13 +106,11 @@ def _(mo):
     `fixation_prob` counts censored runs as not fixed (the verification report says if there
     were any).
     """)
-    return
 
 
 @app.cell
 def _(precision, results):
     precision(results)
-    return
 
 
 @app.cell
@@ -111,13 +120,11 @@ def _(mo):
     observed variance between its graphs). Near 0 the middle-95% band measures structure; near 1
     the band, and the stands-out test built on it, is mostly noise.
     """)
-    return
 
 
 @app.cell
 def _(random_noise_share, results):
     random_noise_share(results)
-    return
 
 
 @app.cell
@@ -127,13 +134,11 @@ def _(mo):
     z-score. About 5% of cells should fall beyond 1.96; many more means the engine, the seeding
     or the SE is wrong.
     """)
-    return
 
 
 @app.cell
 def _(pilot_agreement, results):
     pilot_agreement(results)
-    return
 
 
 @app.cell
@@ -155,7 +160,6 @@ def _(mo, plt, results, stamp):
         _ax.legend(frameon=False)
         stamp(_out, results)
     _out
-    return
 
 
 @app.cell
@@ -166,7 +170,7 @@ def _():
     from moran_graphs.hpc import load_report
     from moran_graphs.plan import DATA_ROOT, load_run
     from moran_graphs.plots import (load, pilot_agreement, precision, print_run, print_run_report, random_noise_share,
-                                    stamp)
+                                    stamp, wait_and_cpu)
 
     return (
         DATA_ROOT,
@@ -181,6 +185,7 @@ def _():
         print_run_report,
         random_noise_share,
         stamp,
+        wait_and_cpu,
     )
 
 

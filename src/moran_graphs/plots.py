@@ -25,8 +25,8 @@ from plotly.subplots import make_subplots
 
 from moran_graphs.engine import FIXED
 from moran_graphs.hpc import load_report
-from moran_graphs.plan import (DATA_ROOT, HALF_WIDTH_TARGET, Z95, load_run, load_zoo, read_graph, read_positions,
-                               run_dir, zoo_dir)
+from moran_graphs.plan import (DATA_ROOT, HALF_WIDTH_TARGET, Z95, load_run, load_zoo, plan_dir, read_graph,
+                               read_positions, run_dir, zoo_dir)
 from moran_graphs.PopulationGraph import PopulationGraph
 from moran_graphs.properties import graph_from_W, properties
 
@@ -113,6 +113,7 @@ def print_run_report(name):
     blocks, speed = report["blocks"], report["speed"]
     submissions = json.loads((run_dir(name) / "submissions.json").read_text())
     requested = sum(sub["n_workers"] for sub in submissions)
+    submitted = _submitted(name)
     # finalize writes verification.txt last, so its mtime is when the report was done
     finished = (run_dir(name) / "report" / "verification.txt").stat().st_mtime
     started = (blocks["received"] - blocks["seconds"]).min()
@@ -124,8 +125,9 @@ def print_run_report(name):
         return f"{seconds / 60:.1f} min" if seconds < 3600 else f"{seconds / 3600:.2f} h"
 
     print(f"{name}: verification {report['verification']['overall']}, {len(blocks):,} blocks\n")
-    print(f"YOUR WAIT: {minutes(finished - submissions[0]['time'])} from the first submission to the report")
-    print(f"  {minutes(started - submissions[0]['time'])} until the first block started (queue, dispatcher)")
+    print(f"YOUR WAIT: {minutes(finished - submitted)} from the first submission to the report")
+    print(f"  {minutes(started - submitted)} until the first block started (queue, dispatcher, zoo, and the runs "
+          "before it: its pilot, the plan's earlier runs)")
     print(f"  {minutes(blocks['received'].max() - started)} simulating, "
           f"{minutes(finished - blocks['received'].max())} until the report was written\n")
     print(f"CPU time simulating   {speed['cpu_hours']:.2f} CPU hours")
@@ -133,6 +135,40 @@ def print_run_report(name):
           f"max {length[1]:.1f})")
     print(f"workers               {blocks['worker'].nunique()} of {requested} requested got a block")
     print(f"tail                  {minutes(tail)} from the first worker's last block to the last block")
+
+
+def _submitted(name):
+    """When you submitted a run, so your wait starts there: a stage two's pilot's submission; for a run a plan's
+    dispatcher served, the plan's first launch (the run's own record is when the dispatcher got to it); else the
+    run's own first submission."""
+    pilot = load_run(name).get("pilot")
+    if pilot:
+        return _submitted(pilot)
+    first = json.loads((run_dir(name) / "submissions.json").read_text())[0]
+    if "plan" in first:
+        first = json.loads((plan_dir(first["plan"]) / "submissions.json").read_text())[0]
+    return first["time"]
+
+
+def wait_and_cpu(names):
+    """Your wait (from submission to the finished report, see _submitted) and the CPU hours simulating of runs
+    launched together, one row per run and a total row: the earliest submission to the last report, and the summed
+    CPU hours. A stage two's CPU hours include its pilot's."""
+    rows = []
+    for name in names:
+        runs = [name] + [pilot for pilot in [load_run(name).get("pilot")] if pilot]
+        rows.append({"run": name, "submitted": _submitted(name),
+                     # finalize writes verification.txt last, so its mtime is when the report was done
+                     "report": (run_dir(name) / "report" / "verification.txt").stat().st_mtime,
+                     "cpu_hours": sum(load_report(run, [])["speed"]["cpu_hours"] for run in runs)})
+    table = pd.DataFrame(rows)
+    total = {"run": "total", "submitted": table["submitted"].min(), "report": table["report"].max(),
+             "cpu_hours": table["cpu_hours"].sum()}
+    table = pd.concat([table, pd.DataFrame([total])], ignore_index=True)
+    table.insert(3, "wait_hours", (table["report"] - table["submitted"]) / 3600)
+    for column in ("submitted", "report"):
+        table[column] = [time.strftime("%Y-%m-%d %H:%M", time.localtime(t)) for t in table[column]]
+    return table.round({"wait_hours": 2, "cpu_hours": 1})
 
 
 def load(runs):
