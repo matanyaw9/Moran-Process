@@ -381,11 +381,7 @@ def type_thumbnails(results, n_nodes=16, n_cols=8):
     """A small drawing of each graph type in results (random graphs left out), in graph_vs_control's order: the
     type's graph with N closest to n_nodes (the smaller on a tie), in its category's color, titled with its type
     and N. A visual legend for the figures that draw one line per graph type."""
-    graphs = results[results["category"] != "Random"]
-    picks = (graphs.assign(distance=(graphs["n_nodes"] - n_nodes).abs()).sort_values(["distance", "n_nodes"])
-             .drop_duplicates("graph_type"))
-    picks = picks.sort_values(["category", "is_directed"], key=lambda column: column.map(list(COLORS).index)
-                              if column.name == "category" else column)
+    picks = _thumbnail_graphs(results, n_nodes)
     n_rows = -(-len(picks) // n_cols)
     fig, axes = plt.subplots(n_rows, n_cols, figsize=(1.4 * n_cols, 1.5 * n_rows), squeeze=False, layout="constrained")
     for ax, (_, row) in zip(axes.flat, picks.iterrows()):
@@ -394,6 +390,33 @@ def type_thumbnails(results, n_nodes=16, n_cols=8):
     for ax in axes.flat[len(picks):]:
         ax.set_axis_off()
     return fig
+
+
+def _thumbnail_graphs(results, n_nodes=16):
+    """One results row per graph type (random graphs left out), in graph_vs_control's order: the type's graph with
+    N closest to n_nodes, the smaller on a tie."""
+    graphs = results[results["category"] != "Random"]
+    picks = (graphs.assign(distance=(graphs["n_nodes"] - n_nodes).abs()).sort_values(["distance", "n_nodes"])
+             .drop_duplicates("graph_type"))
+    return picks.sort_values(["category", "is_directed"], key=lambda column: column.map(list(COLORS).index)
+                             if column.name == "category" else column)
+
+
+def _thumbnail_layout(row):
+    """One graph (a results row) laid out as _draw lays it out, each axis scaled into [0, 1] as matplotlib's autoscale
+    does (stored positions can be anisotropic, a lung's x spans 100 and its y 3), an axis with no extent centered:
+    the node positions (N, 2) and the edges as one line with NaN breaks."""
+    zoo = load_run(row["run"])["zoo"]
+    G = graph_from_W(read_graph(zoo, row["graph_idx"]))
+    positions = read_positions(zoo, row["graph_idx"])
+    pos = nx.kamada_kawai_layout(G) if np.isnan(positions).any() else dict(enumerate(positions))
+    xy = np.array([pos[node] for node in range(len(pos))], dtype=float)
+    extent = np.ptp(xy, axis=0)
+    xy = np.where(extent > 0, (xy - xy.min(axis=0)) / np.where(extent > 0, extent, 1), 0.5)
+    edges = np.array(G.edges(), dtype=int).reshape(-1, 2)
+    segments = np.full((len(edges), 3, 2), np.nan)
+    segments[:, 0], segments[:, 1] = xy[edges[:, 0]], xy[edges[:, 1]]
+    return xy, segments.reshape(-1, 2)
 
 
 def sweep(ax, df, category, kwarg, y):
@@ -557,14 +580,15 @@ def _rule_line(update_rule):
     return dict(color="rgb({:.0f},{:.0f},{:.0f})".format(*255 * ((1 - share) * db_color + share * bd_color)))
 
 
-def rules_vs_control(results, metric="fixation_prob"):
+def rules_vs_control(results, metric="fixation_prob", thumbnails=False):
     """Plotly figure at one r, one row of panels per graph type and one column per control (as in
     graph_vs_control): the type's metric over each control against N, one line per update rule and engine, named
     "rule · engine" and colored by rule (_rule_line). Takes several batches' load() results concatenated: load()
     computes each rule's ratios against that rule's own random graphs, so rules never share a reference. Error
     bars: the ratio's 95% CI (no ensemble band: one per line would hide the lines). Each row has its own y axis, log
     only where its ratios span more than 100x. A type needs one graph per N on each line; what is left out is
-    printed. A click on a legend entry hides that line in every panel."""
+    printed. A click on a legend entry hides that line in every panel. thumbnails: a first column with each row's
+    graph type drawn small (N about 16, see _thumbnail_graphs)."""
     if results["r"].nunique() != 1:
         raise ValueError(f"one r at a time, got r = {sorted(results['r'].unique())}")
     graphs = results[results["category"] != "Random"]
@@ -585,14 +609,20 @@ def rules_vs_control(results, metric="fixation_prob"):
     quantity = {"fixation_prob": "fixation probability", "mean_fixation_time": "mean fixation time",
                 "absorption_time": "mean absorption time"}[metric]
     columns = {"random": "random graphs ensemble (mean)", "complete": "complete graph", "grid": "grid"}
+    offset = int(thumbnails)  # the thumbnail column, if drawn, comes before the control columns
+    n_cols = offset + len(columns)
 
-    fig = make_subplots(rows=len(types), cols=len(columns), shared_xaxes=True, shared_yaxes=True,
-                        subplot_titles=list(columns.values()), horizontal_spacing=0.03, vertical_spacing=0.03)
+    # x shared within each control column and y within each row's control columns (below), never with the
+    # thumbnail column; wider gaps with thumbnails, so the first control column's y title clears the drawing
+    fig = make_subplots(rows=len(types), cols=n_cols,
+                        subplot_titles=[""] * offset + list(columns.values()),
+                        horizontal_spacing=0.07 if thumbnails else 0.03, vertical_spacing=0.03)
     fig.update_annotations(font_size=13)  # the column titles, the only annotations so far
     in_legend = set()
+    thumbnail_graphs = _thumbnail_graphs(graphs).set_index("graph_type") if thumbnails else None
     for row, graph_type in enumerate(types, start=1):
         of_type = graphs[graphs["graph_type"] == graph_type]
-        for col, control in enumerate(columns, start=1):
+        for col, control in enumerate(columns, start=1 + offset):
             ratio = f"{metric}_over_{control}"
             if kinds.at[graph_type, "category"].lower() == control:  # a control is not drawn over itself
                 continue
@@ -613,10 +643,29 @@ def rules_vs_control(results, metric="fixation_prob"):
                 in_legend.add(name)
         fig.update_yaxes(type=_scale(of_type[[f"{metric}_over_{control}" for control in columns]].to_numpy().ravel()),
                          row=row)
-        fig.update_yaxes(title_text=f"{graph_type}<br>/ control", row=row, col=1)
-    fig.add_hline(y=1, line_dash="dash", line_color="#333", line_width=1, row="all", col="all")
-    fig.update_xaxes(type=_scale(graphs["n_nodes"].to_numpy()))
-    fig.update_xaxes(title_text="N", row=len(types))
+        # with thumbnails the type's name moves beside its drawing
+        fig.update_yaxes(title_text="/ control" if thumbnails else f"{graph_type}<br>/ control", row=row,
+                         col=1 + offset)
+        first = (row - 1) * n_cols + offset + 1  # the number of the row's first control panel's axes
+        for col in range(offset + 2, n_cols + 1):
+            fig.update_yaxes(matches="y" if first == 1 else f"y{first}", showticklabels=False, row=row, col=col)
+        if thumbnails:  # the graph drawn as plotly traces in its own panel, so it scales and stays in place
+            nodes, edges = _thumbnail_layout(thumbnail_graphs.loc[graph_type])
+            fig.add_scatter(x=edges[:, 0], y=edges[:, 1], mode="lines", line=dict(color="#aaa", width=0.8),
+                            hoverinfo="skip", showlegend=False, row=row, col=1)
+            fig.add_scatter(x=nodes[:, 0], y=nodes[:, 1], mode="markers", hoverinfo="skip", showlegend=False,
+                            marker=dict(color=COLORS[kinds.at[graph_type, "category"]], size=6), row=row, col=1)
+            fig.update_yaxes(title_text=graph_type, type="linear", showticklabels=False, showline=False, ticks="",
+                             showgrid=False, zeroline=False, row=row, col=1)
+    for col in range(1 + offset, n_cols + 1):
+        fig.add_hline(y=1, line_dash="dash", line_color="#333", line_width=1, row="all", col=col)
+        fig.update_xaxes(type=_scale(graphs["n_nodes"].to_numpy()), col=col)
+        bottom = (len(types) - 1) * n_cols + col  # the number of the column's bottom panel's axes
+        for row in range(1, len(types)):
+            fig.update_xaxes(matches=f"x{bottom}", showticklabels=False, row=row, col=col)
+        fig.update_xaxes(title_text="N", row=len(types), col=col)
+    if thumbnails:
+        fig.update_xaxes(visible=False, type="linear", col=1)
     fig.update_layout(title=f"{quantity.capitalize()} over each control, by update rule, r = {results['r'].iloc[0]:g}",
                       template="simple_white", height=150 + 260 * len(types))
     stamp(fig, results).layout.annotations[-1].yshift = 24  # the stamp, above the third column's title
