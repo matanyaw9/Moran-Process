@@ -146,8 +146,9 @@ Abbara & Bitbol 2023 (Supplement §5), which gives the same results as their mai
 - **Integration.** `update_rule="deme:K=100,m=0.01,migration=flux"`, every key required, because
   the string is part of the results key. `engine.py` parses it and builds M; the Rust engine takes
   M, the start deme, K, r, seeds and `max_steps`.
-- **Binomial sampler.** `rand_distr::Binomial` (exact, O(1) per draw), fed by the engine's own
-  `Rng` through an `RngCore` adapter, so every draw traces back to the run's seed.
+- **Random numbers.** `rand_distr::Binomial` (exact, O(1) per draw) on
+  `rand_xoshiro::Xoshiro256PlusPlus`, seeded per run with `seed_from_u64(seed)`, so every draw
+  traces back to the run's seed.
 - **Sweep grid** (provisional, settled after benchmarking). K = 100, and 1000 if affordable; r as in
   the other runs; m on a log grid from about 1e-5 (rare migration) to about 0.3 (frequent).
 

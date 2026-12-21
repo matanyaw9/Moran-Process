@@ -1,4 +1,5 @@
 pub mod moran;
+pub mod deme;
 
 #[cfg(feature = "python")]
 mod python {

@@ -22,7 +22,7 @@ pub struct Runs {
 }
 
 impl Runs {
-    fn push(&mut self, (outcome, steps, n_changes): Outcome) {
+    pub(crate) fn push(&mut self, (outcome, steps, n_changes): Outcome) {
         self.outcome.push(outcome);
         self.steps.push(steps);
         self.n_changes.push(n_changes);
