@@ -119,6 +119,38 @@ Parameters: D demes (the nodes), deme size K, migration rates m_ij, and the adva
 - **Flow.** In a gut model with flow and nutrient gradients, the neutral fixation probability
   rises, because flow makes fate depend on position (Labavić, Loverdo & Bitbol 2022).
 
+### The deme model as implemented
+
+Decided 2026-12-15 to 12-21 (branch `deme-engine`). It follows the "local binomial" variant of
+Abbara & Bitbol 2023 (Supplement §5), which gives the same results as their main model (Fig. S5).
+
+- **Generation.** Each deme holds exactly K cells at the bottleneck. Grow, migrate, then sample:
+  - growth: x' = r·x / (1 + (r - 1)·x), the paper's Eq. S1 with e^(st) = r;
+  - migration (soft selection: a deme's export does not depend on its fitness):
+    x̃_i = Σ_j M[j,i]·x'_j;
+  - bottleneck: Binomial(K, x̃_i) mutants, the rest residents.
+  - With one deme this is the Wright-Fisher model.
+- **Migration matrix.** M[j,i] is the share of deme i's founders that come from deme j, so every
+  column sums to 1. Built in Python from W and m:
+  - `flux` (default, physical): M[j,i] = m·W[j,i] off the diagonal, M[i,i] = 1 - m·Σ_j W[j,i]. This
+    is the paper's own parametrization (m per unit weight). It is an error if m·max_i Σ_j W[j,i] > 1.
+    Every undirected graph, and every directed graph that conserves flow, is a circulation, so at
+    frequent migration its fixation probability is near the well-mixed value.
+  - Controls: `receive` (every deme receives a share m, dB-like), M[j,i] = m·W[j,i] / Σ_k W[k,i];
+    `send` (every deme sends a share m, Bd-like), M[j,i] = m·W[j,i] / Σ_k W[j,k].
+- **Start.** One mutant cell in the deme marked by `initial`; start demes uniform, as for the other
+  rules.
+- **Outcome.** FIXED: every deme all mutant. EXTINCT: no mutant left. CENSORED: `max_steps`
+  generations reached. `steps` counts generations (times are in generations, not Moran steps);
+  `n_changes` counts the generations in which any deme's mutant count changed.
+- **Integration.** `update_rule="deme:K=100,m=0.01,migration=flux"`, every key required, because
+  the string is part of the results key. `engine.py` parses it and builds M; the Rust engine takes
+  M, the start deme, K, r, seeds and `max_steps`.
+- **Binomial sampler.** `rand_distr::Binomial` (exact, O(1) per draw), fed by the engine's own
+  `Rng` through an `RngCore` adapter, so every draw traces back to the run's seed.
+- **Sweep grid** (provisional, settled after benchmarking). K = 100, and 1000 if affordable; r as in
+  the other runs; m on a log grid from about 1e-5 (rare migration) to about 0.3 (frequent).
+
 ## 5. The graphs
 
 Factories in `PopulationGraph.py`. The kwargs are the recipe.
