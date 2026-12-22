@@ -1,10 +1,33 @@
 //! Demes based Evolutionary Graph Theory Simulation 
 //! from Abbara & Bitbol 2023, PNAS Nexus 2:pgad392 (local binomial variant).
 
-use crate::moran;
+use crate::{deme, moran};
 use rand_distr::{Binomial, Distribution};
 use rand_xoshiro::Xoshiro256PlusPlus;
 use rand_xoshiro::rand_core::SeedableRng;
+
+
+
+fn run(deme_size: u64, r: f64, rng: &mut Xoshiro256PlusPlus, max_steps: u64) -> moran::Outcome {
+    
+    // initial state
+    let mut mutants: u32  = 1;
+    let mut n_changes: u32 = 0;
+
+    for steps in 1..=max_steps{
+        let x = mutants as f64  / deme_size as f64;
+        let grown = r * x / (1.0 + (r - 1.0) * x);
+        let next = Binomial::new(deme_size, grown).unwrap().sample(rng);
+        if next != mutants{
+            n_changes += 1;
+        }
+
+    };
+    
+    
+
+
+}
 
 #[cfg(test)]
 mod tests {

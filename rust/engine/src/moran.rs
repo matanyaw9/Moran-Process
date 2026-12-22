@@ -11,7 +11,7 @@ pub const CENSORED: i8 = -1;
 
 /// One run: outcome, Moran steps, and n_changes, the
 /// steps in which a node changed type. Both engines give all three the same distribution.
-type Outcome = (i8, u64, u64);
+pub(crate) type Outcome = (i8, u64, u64);
 
 /// Outcomes of all runs, one column each, so they map straight onto numpy arrays.
 #[derive(Default)]
