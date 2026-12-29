@@ -3,7 +3,7 @@ pub mod deme;
 
 #[cfg(feature = "python")]
 mod python {
-    use crate::moran::{self, Rule};
+    use crate::{deme, moran::{self, Rule}};
     use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
     use pyo3::exceptions::PyValueError;
     use pyo3::prelude::*;
@@ -46,8 +46,33 @@ mod python {
         Ok((runs.outcome.into_pyarray(py), runs.steps.into_pyarray(py), runs.n_changes.into_pyarray(py)))
     }
 
+    /// The deme model: M (shares of each deme's founders, row = source deme) as CSR, one deme per node.
+    #[pyfunction]
+    #[allow(clippy::too_many_arguments)]
+    fn simulate_demes<'py>(
+        py: Python<'py>,
+        indptr: PyReadonlyArray1<'py, i32>,
+        indices: PyReadonlyArray1<'py, i32>,
+        shares: PyReadonlyArray1<'py, f64>,
+        initial_mutants: PyReadonlyArray1<'py, u64>,
+        deme_size: u64,
+        r: f64,
+        seeds: PyReadonlyArray1<'py, u64>,
+        max_steps: u64,
+    ) -> PyResult<(Bound<'py, PyArray1<i8>>, Bound<'py, PyArray1<u64>>, Bound<'py, PyArray1<u64>>)> {
+        let (indptr, indices, shares) = (indptr.as_slice()?, indices.as_slice()?, shares.as_slice()?);
+        let (initial_mutants, seeds) = (initial_mutants.as_slice()?, seeds.as_slice()?);
+        let runs = py.detach(|| {
+            let migration = deme::MigrationMatrix::from_csr(indptr, indices, shares);
+            deme::simulate(&migration, initial_mutants, deme_size, r, seeds, max_steps)
+        });
+        Ok((runs.outcome.into_pyarray(py), runs.steps.into_pyarray(py), runs.n_changes.into_pyarray(py)))
+    }
+
     #[pymodule]
     fn _engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(simulate, m)?)
+        m.add_function(wrap_pyfunction!(simulate, m)?)?;
+        m.add_function(wrap_pyfunction!(simulate_demes, m)?)?;
+        Ok(())
     }
 }

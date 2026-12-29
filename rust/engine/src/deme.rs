@@ -7,14 +7,14 @@ use rand_xoshiro::Xoshiro256PlusPlus;
 use rand_xoshiro::rand_core::SeedableRng;
 
 fn run(
-    sources: &[Vec<(usize, f64)>], // Per deme, its incoming neighbors and the migration share
+    migration: &MigrationMatrix,
     initial_mutants: &[u64],
     deme_size: u64,
     r: f64,
     rng: &mut Xoshiro256PlusPlus,
     max_steps: u64,
 ) -> moran::Outcome {
-    let n_demes = sources.len();
+    let n_demes = migration.n_demes();
     let mut mutants = initial_mutants.to_vec();
     let mut grown_share = vec![0.0; n_demes];
     let mut n_changes = 0;
@@ -42,7 +42,7 @@ fn run(
         for i in 0..n_demes {
             let mut mixed = 0.0;
             let mut total_share = 0.0;
-            for &(source, share) in &sources[i] {
+            for &(source, share) in migration.sources_of(i) {
                 mixed += share * grown_share[source];
                 total_share += share;
             }
@@ -67,32 +67,30 @@ fn run(
     (moran::CENSORED, max_steps, n_changes)
 }
 
-/// One run per seed from `initial_mutants` (mutant count per deme). `migration_matrix` is M row by row:
-/// migration_matrix[j * D + i] is the share of deme i's founders that come from deme j.
+/// One run per seed from `initial_mutants` (mutant count per deme), with migration between demes as in `migration`.
 pub fn simulate(
-    migration_matrix: &[f64],
+    migration: &MigrationMatrix,
     initial_mutants: &[u64],
     deme_size: u64,
     r: f64,
     seeds: &[u64],
     max_steps: u64,
 ) -> moran::Runs {
-    let n_demes = initial_mutants.len();
     assert_eq!(
-        migration_matrix.len(),
-        n_demes * n_demes,
-        "Migration must be D x D"
+        initial_mutants.len(),
+        migration.n_demes(),
+        "one mutant count per deme"
     );
     assert!(
         initial_mutants.iter().all(|&count| count <= deme_size),
         "a deme cannot hold more than K mutants"
     );
-    let sources = sources_from_matrix(migration_matrix, n_demes);
+
     let mut runs = moran::Runs::default();
     for &seed in seeds {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
         runs.push(run(
-            &sources,
+            migration,
             initial_mutants,
             deme_size,
             r,
@@ -103,18 +101,36 @@ pub fn simulate(
     runs
 }
 
-fn sources_from_matrix(migration_matrix: &[f64], n_demes: usize) -> Vec<Vec<(usize, f64)>> {
-    // Built once per call, the loop then visits only the nonzero shares.
-    let mut sources = vec![Vec::new(); n_demes];
-    for j in 0..n_demes {
-        for i in 0..n_demes {
-            let share = migration_matrix[j * n_demes + i];
-            if share > 0.0 {
-                sources[i].push((j, share));
+/// For each deme, the demes that supply its founders and their shares (the nonzeros of M's column).
+pub struct MigrationMatrix {
+    sources: Vec<Vec<(usize, f64)>>,
+}
+
+impl MigrationMatrix {
+    /// M as CSR with row j = source deme j: entry k says that a share shares[k] of deme indices[k]'s
+    /// founders come from deme j. Reads only the stored entries, O(edges): hpc.py calls simulate once
+    /// per start node, about D times per block.
+    pub fn from_csr(indptr: &[i32], indices: &[i32], shares: &[f64]) -> Self {
+        let n_demes = indptr.len() - 1;
+        let mut sources = vec![Vec::new(); n_demes];
+        for j in 0..n_demes {
+            for k in indptr[j] as usize..indptr[j + 1] as usize {
+                if shares[k] > 0.0 {
+                    sources[indices[k] as usize].push((j, shares[k]));
+                }
             }
         }
+        MigrationMatrix { sources }
     }
-    sources
+
+    pub fn n_demes(&self) -> usize {
+        self.sources.len()
+    }
+    
+    /// The demes that supply deme i's founders, with their shares: the nonzeros of M's column i.
+    pub fn sources_of(&self, deme: usize) -> &[(usize, f64)] {
+        &self.sources[deme]
+    }
 }
 
 #[cfg(test)]
@@ -251,8 +267,23 @@ mod tests {
         );
     }
 
+    /// M through MigrationMatrix::from_csr, as the Python binding builds it. m[j][i] is the share of deme i's
+    /// founders that come from deme j (source row, destination column).
+    fn migration(m: &[Vec<f64>]) -> MigrationMatrix {
+        let (mut indptr, mut indices, mut shares) = (vec![0], Vec::new(), Vec::new());
+        for row in m {
+            for (i, &share) in row.iter().enumerate() {
+                if share > 0.0 {
+                    indices.push(i as i32);
+                    shares.push(share);
+                }
+            }
+            indptr.push(indices.len() as i32);
+        }
+        MigrationMatrix::from_csr(&indptr, &indices, &shares)
+    }
+
     /// Runs with seeds 0..repeats from one mutant cell in `start_deme`, asserting none was censored.
-    /// m[j][i] is the share of deme i's founders that come from deme j (source row, destination column).
     fn run_all(
         m: &[Vec<f64>],
         start_deme: usize,
@@ -262,7 +293,7 @@ mod tests {
     ) -> moran::Runs {
         let initial: Vec<u64> = (0..m.len()).map(|i| u64::from(i == start_deme)).collect();
         let seeds: Vec<u64> = (0..repeats).collect();
-        let runs = simulate(&m.concat(), &initial, deme_size, r, &seeds, 1_000_000);
+        let runs = simulate(&migration(m), &initial, deme_size, r, &seeds, 1_000_000);
         assert!(runs.outcome.iter().all(|&x| x != moran::CENSORED));
         assert!(runs.steps.iter().zip(&runs.n_changes).all(|(s, c)| c <= s));
         runs
@@ -356,9 +387,9 @@ mod tests {
     // A start that is already all mutant or all resident ends before the first generation, as in moran.rs.
     #[test]
     fn absorbed_start_ends_at_step_zero() {
-        let m = [vec![0.9, 0.1], vec![0.1, 0.9]].concat();
+        let two_demes = migration(&[vec![0.9, 0.1], vec![0.1, 0.9]]);
         for (initial, outcome) in [([10, 10], moran::FIXED), ([0, 0], moran::EXTINCT)] {
-            let runs = simulate(&m, &initial, 10, 1.5, &[0, 1, 2], 1_000);
+            let runs = simulate(&two_demes, &initial, 10, 1.5, &[0, 1, 2], 1_000);
             assert_eq!(runs.outcome, vec![outcome; 3]);
             assert_eq!(runs.steps, vec![0; 3]);
         }
