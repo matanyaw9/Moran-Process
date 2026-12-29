@@ -4,45 +4,122 @@
 use crate::moran;
 use rand_distr::{Binomial, Distribution};
 use rand_xoshiro::Xoshiro256PlusPlus;
+use rand_xoshiro::rand_core::SeedableRng;
 
-fn run(deme_size: u64, r: f64, rng: &mut Xoshiro256PlusPlus, max_steps: u64) -> moran::Outcome {
-    // Currently assuming constant deme population size.
-
-    // initial state
-    let mut mutants = 1;
+fn run(
+    sources: &[Vec<(usize, f64)>], // Per deme, its incoming neighbors and the migration share
+    initial_mutants: &[u64],
+    deme_size: u64,
+    r: f64,
+    rng: &mut Xoshiro256PlusPlus,
+    max_steps: u64,
+) -> moran::Outcome {
+    let n_demes = sources.len();
+    let mut mutants = initial_mutants.to_vec();
+    let mut grown_share = vec![0.0; n_demes];
     let mut n_changes = 0;
+    let total_cells = deme_size * n_demes as u64;
 
-    if mutants == deme_size {
+    let start_mutants: u64 = mutants.iter().sum();
+    if start_mutants == 0 {
+        return (moran::EXTINCT, 0, 0);
+    }
+    if start_mutants == total_cells {
         return (moran::FIXED, 0, 0);
     }
 
     for step in 1..=max_steps {
-        let mutants_growth = r * mutants as f64;
-        let wt_growth = (deme_size - mutants) as f64; // wild type has fitness 1
-        let mutants_share = mutants_growth / (mutants_growth + wt_growth);
+        // Per Deme Growth
+        for j in 0..n_demes {
+            let mutant_growth = r * mutants[j] as f64;
+            let wt_growth = (deme_size - mutants[j]) as f64;
+            grown_share[j] = mutant_growth / (mutant_growth + wt_growth);
+        }
 
-        // In the next generation we will have K individuals. "Who is their father" is like a biased coinflip per individual.
-        let next_gen_mutants = Binomial::new(deme_size, mutants_share).unwrap().sample(rng);
-
-        if next_gen_mutants != mutants {
+        let mut changed = false;
+        let mut total_mutants = 0;
+        // Migration + Bottleneck random picking
+        for i in 0..n_demes {
+            let mut mixed = 0.0;
+            let mut total_share = 0.0;
+            for &(source, share) in &sources[i] {
+                mixed += share * grown_share[source];
+                total_share += share;
+            }
+            // Dividing by the shares' own total keeps an all-mutant neighborhood exactly 1, despite round-off.
+            let next_gen_mutants = Binomial::new(deme_size, mixed / total_share)
+                .unwrap()
+                .sample(rng);
+            changed |= next_gen_mutants != mutants[i];
+            mutants[i] = next_gen_mutants;
+            total_mutants += next_gen_mutants;
+        }
+        if changed {
             n_changes += 1;
         }
-        mutants = next_gen_mutants;
-        if mutants == 0 {
+        if total_mutants == 0 {
             return (moran::EXTINCT, step, n_changes);
         }
-        if mutants == deme_size {
+        if total_mutants == total_cells {
             return (moran::FIXED, step, n_changes);
         }
     }
+    (moran::CENSORED, max_steps, n_changes)
+}
 
-    return (moran::CENSORED, max_steps, n_changes);
+/// One run per seed from `initial_mutants` (mutant count per deme). `migration_matrix` is M row by row:
+/// migration_matrix[j * D + i] is the share of deme i's founders that come from deme j.
+pub fn simulate(
+    migration_matrix: &[f64],
+    initial_mutants: &[u64],
+    deme_size: u64,
+    r: f64,
+    seeds: &[u64],
+    max_steps: u64,
+) -> moran::Runs {
+    let n_demes = initial_mutants.len();
+    assert_eq!(
+        migration_matrix.len(),
+        n_demes * n_demes,
+        "Migration must be D x D"
+    );
+    assert!(
+        initial_mutants.iter().all(|&count| count <= deme_size),
+        "a deme cannot hold more than K mutants"
+    );
+    let sources = sources_from_matrix(migration_matrix, n_demes);
+    let mut runs = moran::Runs::default();
+    for &seed in seeds {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+        runs.push(run(
+            &sources,
+            initial_mutants,
+            deme_size,
+            r,
+            &mut rng,
+            max_steps,
+        ));
+    }
+    runs
+}
+
+fn sources_from_matrix(migration_matrix: &[f64], n_demes: usize) -> Vec<Vec<(usize, f64)>> {
+    // Built once per call, the loop then visits only the nonzero shares.
+    let mut sources = vec![Vec::new(); n_demes];
+    for j in 0..n_demes {
+        for i in 0..n_demes {
+            let share = migration_matrix[j * n_demes + i];
+            if share > 0.0 {
+                sources[i].push((j, share));
+            }
+        }
+    }
+    sources
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand_xoshiro::rand_core::SeedableRng;
 
     /// P(k successes in n trials) for every k, from log-factorials so that p near 0 or 1 does not underflow.
     fn binomial_pmf(n: usize, p: f64) -> Vec<f64> {
@@ -174,21 +251,86 @@ mod tests {
         );
     }
 
+    /// Runs with seeds 0..repeats from one mutant cell in `start_deme`, asserting none was censored.
+    /// m[j][i] is the share of deme i's founders that come from deme j (source row, destination column).
+    fn run_all(
+        m: &[Vec<f64>],
+        start_deme: usize,
+        deme_size: u64,
+        r: f64,
+        repeats: u64,
+    ) -> moran::Runs {
+        let initial: Vec<u64> = (0..m.len()).map(|i| u64::from(i == start_deme)).collect();
+        let seeds: Vec<u64> = (0..repeats).collect();
+        let runs = simulate(&m.concat(), &initial, deme_size, r, &seeds, 1_000_000);
+        assert!(runs.outcome.iter().all(|&x| x != moran::CENSORED));
+        assert!(runs.steps.iter().zip(&runs.n_changes).all(|(s, c)| c <= s));
+        runs
+    }
+
+    fn count_fixed(runs: &moran::Runs) -> u64 {
+        runs.outcome.iter().filter(|&&x| x == moran::FIXED).count() as u64
+    }
+
+    // Neutral: sum_i pi_i x_i is a martingale, where pi = M pi (pi_j = sum_i M[j][i] pi_i: a lineage in deme
+    // i came from deme j with probability M[j][i]). So from one cell in deme i, fixation_prob = pi_i / K.
+    // This M is unbalanced, with pi proportional to (0.6, 1.5, 1). Read transposed, M has uniform pi
+    // (its columns sum to 1), which gives 1 / (D K) from every deme: 0.033 against 0.019 from deme 0.
+    #[test]
+    fn neutral_fixation_prob_follows_lineages() {
+        let m = vec![
+            vec![0.5, 0.0, 0.3],
+            vec![0.5, 0.8, 0.0],
+            vec![0.0, 0.2, 0.7],
+        ];
+        let (deme_size, repeats) = (10, 100_000);
+        let pi = [0.6 / 3.1, 1.5 / 3.1, 1.0 / 3.1];
+        for start_deme in 0..3 {
+            let runs = run_all(&m, start_deme, deme_size, 1.0, repeats);
+            let want = pi[start_deme] / deme_size as f64;
+            assert_frequency(
+                count_fixed(&runs),
+                want,
+                repeats,
+                &format!("start deme {start_deme}"),
+            );
+        }
+    }
+
+    // The hub supplies 30% of every leaf's founders and receives nothing back. A mutant in a leaf can
+    // never reach the hub, which keeps exporting residents, so it always goes extinct; from the hub it
+    // can fix. Reading m transposed would let leaf mutants reach the hub.
+    #[test]
+    fn directed_star_fixes_only_from_hub() {
+        let mut m = vec![vec![0.0; 4]; 4];
+        m[0][0] = 1.0;
+        for leaf in 1..4 {
+            m[0][leaf] = 0.3;
+            m[leaf][leaf] = 0.7;
+        }
+        assert!(
+            run_all(&m, 0, 10, 2.0, 2_000)
+                .outcome
+                .contains(&moran::FIXED)
+        );
+        assert!(
+            run_all(&m, 1, 10, 2.0, 2_000)
+                .outcome
+                .iter()
+                .all(|&x| x == moran::EXTINCT)
+        );
+    }
+
     #[test]
     fn one_deme_matches_exact_chain() {
         let repeats = 100_000;
         for (deme_size, r) in [(100, 1.0), (100, 1.1), (20, 1.5), (20, 0.9)] {
-            let (mut fixed, mut fixation_times) = (0, Vec::new());
-            for seed in 0..repeats {
-                let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
-                let (outcome, steps, n_changes) = run(deme_size, r, &mut rng, 1_000_000);
-                assert_ne!(outcome, moran::CENSORED);
-                assert!(n_changes <= steps);
-                if outcome == moran::FIXED {
-                    fixed += 1;
-                    fixation_times.push(steps);
-                }
-            }
+            let runs = run_all(&[vec![1.0]], 0, deme_size, r, repeats);
+            let fixation_times: Vec<u64> = (0..runs.outcome.len())
+                .filter(|&k| runs.outcome[k] == moran::FIXED)
+                .map(|k| runs.steps[k])
+                .collect();
+            let fixed = fixation_times.len() as u64;
             let (fixation_prob, mean_fixation_time) = one_deme_exact(deme_size as usize, r);
             let label = format!("K={deme_size} r={r}");
             if r == 1.0 {
@@ -208,6 +350,17 @@ mod tests {
                 mean_fixation_time,
                 &format!("{label} mean_fixation_time"),
             );
+        }
+    }
+
+    // A start that is already all mutant or all resident ends before the first generation, as in moran.rs.
+    #[test]
+    fn absorbed_start_ends_at_step_zero() {
+        let m = [vec![0.9, 0.1], vec![0.1, 0.9]].concat();
+        for (initial, outcome) in [([10, 10], moran::FIXED), ([0, 0], moran::EXTINCT)] {
+            let runs = simulate(&m, &initial, 10, 1.5, &[0, 1, 2], 1_000);
+            assert_eq!(runs.outcome, vec![outcome; 3]);
+            assert_eq!(runs.steps, vec![0; 3]);
         }
     }
 
