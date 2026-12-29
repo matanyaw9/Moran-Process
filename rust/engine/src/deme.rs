@@ -126,7 +126,7 @@ impl MigrationMatrix {
     pub fn n_demes(&self) -> usize {
         self.sources.len()
     }
-    
+
     /// The demes that supply deme i's founders, with their shares: the nonzeros of M's column i.
     pub fn sources_of(&self, deme: usize) -> &[(usize, f64)] {
         &self.sources[deme]

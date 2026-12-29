@@ -129,7 +129,11 @@ impl Adj {
                 .filter(|&(_, k)| weights[k] > 0.0)
                 .map(|(i, k)| {
                     let j = indices[k] as usize;
-                    if transpose { (j, i, weights[k]) } else { (i, j, weights[k]) }
+                    if transpose {
+                        (j, i, weights[k])
+                    } else {
+                        (i, j, weights[k])
+                    }
                 })
         };
         let mut ptr = vec![0u32; n + 1];
@@ -148,7 +152,11 @@ impl Adj {
             next[row] += 1;
         }
         let weighted = w.windows(2).any(|p| p[0] != p[1]);
-        Adj { ptr, idx, w: weighted.then_some(w) }
+        Adj {
+            ptr,
+            idx,
+            w: weighted.then_some(w),
+        }
     }
 
     /// Replaces each row's weights by their running sum, for binary-search draws.
@@ -183,7 +191,11 @@ struct Population {
 
 impl Population {
     fn new(n: usize, n_types: usize) -> Self {
-        Population { kind: vec![0; n], pools: vec![Vec::new(); n_types], slot: vec![0; n] }
+        Population {
+            kind: vec![0; n],
+            pools: vec![Vec::new(); n_types],
+            slot: vec![0; n],
+        }
     }
 
     fn place(&mut self, initial: &[bool]) {
@@ -193,7 +205,10 @@ impl Population {
             pool.clear();
         }
         self.pools[0].extend(0..n as u32);
-        self.slot.iter_mut().enumerate().for_each(|(i, s)| *s = i as u32);
+        self.slot
+            .iter_mut()
+            .enumerate()
+            .for_each(|(i, s)| *s = i as u32);
         for (node, &mutant) in initial.iter().enumerate() {
             if mutant {
                 self.set(node, 1);
@@ -222,14 +237,27 @@ impl Population {
 /// One run from the current placement, Bd steps on `out` (cumulative weights) and dB steps on
 /// `inc`. A step whose reproducer has no out-neighbors (Bd) or whose dying node has no
 /// in-neighbors (dB) changes nothing but still counts.
-fn run(out: &Adj, inc: &Adj, rule: Rule, fitness: &[f64], pop: &mut Population, rng: &mut Rng, max_steps: u64) -> Outcome {
+fn run(
+    out: &Adj,
+    inc: &Adj,
+    rule: Rule,
+    fitness: &[f64],
+    pop: &mut Population,
+    rng: &mut Rng,
+    max_steps: u64,
+) -> Outcome {
     let n = pop.kind.len();
     if let Some(t) = pop.fixed() {
         return (if t == 1 { FIXED } else { EXTINCT }, 0, 0);
     }
     let mut changes = 0;
     for step in 1..=max_steps {
-        let total: f64 = pop.pools.iter().zip(fitness).map(|(p, f)| p.len() as f64 * f).sum();
+        let total: f64 = pop
+            .pools
+            .iter()
+            .zip(fitness)
+            .map(|(p, f)| p.len() as f64 * f)
+            .sum();
         if total == 0.0 {
             return (CENSORED, max_steps, changes); // only fitness-0 types left, nothing can ever change
         }
@@ -239,8 +267,14 @@ fn run(out: &Adj, inc: &Adj, rule: Rule, fitness: &[f64], pop: &mut Population, 
             Rule::Mixed(q) => rng.uniform() < q,
             Rule::Link => unreachable!("link runs in run_skipping only"),
         };
-        let replaced = if birth_first { bd_step(out, fitness, pop, rng, total) } else { db_step(inc, fitness, pop, rng) };
-        let Some((target, t)) = replaced else { continue };
+        let replaced = if birth_first {
+            bd_step(out, fitness, pop, rng, total)
+        } else {
+            db_step(inc, fitness, pop, rng)
+        };
+        let Some((target, t)) = replaced else {
+            continue;
+        };
         if pop.kind[target] != t {
             pop.set(target, t);
             changes += 1;
@@ -254,8 +288,16 @@ fn run(out: &Adj, inc: &Adj, rule: Rule, fitness: &[f64], pop: &mut Population, 
 
 /// Reproducer by fitness (`total` is the total fitness), then the node it replaces by its W row.
 /// Returns that node and the reproducer's type, or None when the reproducer has no out-edges.
-fn bd_step(out: &Adj, fitness: &[f64], pop: &Population, rng: &mut Rng, total: f64) -> Option<(usize, u8)> {
-    let t = rng.pick(fitness.len(), total, |k| pop.pools[k].len() as f64 * fitness[k]);
+fn bd_step(
+    out: &Adj,
+    fitness: &[f64],
+    pop: &Population,
+    rng: &mut Rng,
+    total: f64,
+) -> Option<(usize, u8)> {
+    let t = rng.pick(fitness.len(), total, |k| {
+        pop.pools[k].len() as f64 * fitness[k]
+    });
     let parent = pop.pools[t][rng.below(pop.pools[t].len())] as usize;
     let r = out.range(parent);
     if r.is_empty() {
@@ -281,7 +323,9 @@ fn bd_step(out: &Adj, fitness: &[f64], pop: &Population, rng: &mut Rng, total: f
 fn db_step(inc: &Adj, fitness: &[f64], pop: &Population, rng: &mut Rng) -> Option<(usize, u8)> {
     let dead = rng.below(pop.kind.len());
     let r = inc.range(dead);
-    let weight = |k: usize| fitness[pop.kind[inc.idx[r.start + k] as usize] as usize] * inc.weight(r.start + k);
+    let weight = |k: usize| {
+        fitness[pop.kind[inc.idx[r.start + k] as usize] as usize] * inc.weight(r.start + k)
+    };
     let in_total: f64 = (0..r.len()).map(weight).sum();
     if in_total == 0.0 {
         return None;
@@ -341,15 +385,15 @@ impl Fenwick {
 /// out-weight), total step rate the total fitness. Link: rate f_i * (active out-weight), total
 /// step rate the sum of f_i * (total out-weight).
 struct Active {
-    inc: Adj,             // in-neighbors: who is affected when a node flips
+    inc: Adj, // in-neighbors: who is affected when a node flips
     link: bool,
-    row_total: Vec<f64>,  // total out-weight of each node
-    count: Vec<u32>,      // active out-edges, exact, so "none left" never drifts
-    weight: Vec<f64>,     // active out-weight
+    row_total: Vec<f64>, // total out-weight of each node
+    count: Vec<u32>,     // active out-edges, exact, so "none left" never drifts
+    weight: Vec<f64>,    // active out-weight
     rate: Vec<f64>,
     tree: Fenwick,
-    mass: Vec<f64>,       // per type, the sum of parent_weight over its nodes
-    n_live: usize,        // nodes with rate > 0; 0 means the process is stuck
+    mass: Vec<f64>, // per type, the sum of parent_weight over its nodes
+    n_live: usize,  // nodes with rate > 0; 0 means the process is stuck
     flips: usize,
 }
 
@@ -359,11 +403,16 @@ impl Active {
         Active {
             inc: Adj::new(indptr, indices, weights, true),
             link,
-            row_total: (0..n).map(|i| out.range(i).map(|k| out.weight(k)).sum()).collect(),
+            row_total: (0..n)
+                .map(|i| out.range(i).map(|k| out.weight(k)).sum())
+                .collect(),
             count: vec![0; n],
             weight: vec![0.0; n],
             rate: vec![0.0; n],
-            tree: Fenwick { tree: Vec::with_capacity(n + 1), total: 0.0 },
+            tree: Fenwick {
+                tree: Vec::with_capacity(n + 1),
+                total: 0.0,
+            },
             mass: Vec::new(),
             n_live: 0,
             flips: 0,
@@ -418,7 +467,11 @@ impl Active {
             return 0.0;
         }
         let rate = fitness[kind[i] as usize] * self.weight[i];
-        if self.link { rate } else { rate / self.row_total[i] }
+        if self.link {
+            rate
+        } else {
+            rate / self.row_total[i]
+        }
     }
 
     fn update_rate(&mut self, i: usize, fitness: &[f64], kind: &[u8]) {
@@ -447,7 +500,11 @@ impl Active {
                 self.weight[src] += w;
             } else {
                 self.count[src] -= 1;
-                self.weight[src] = if self.count[src] == 0 { 0.0 } else { self.weight[src] - w };
+                self.weight[src] = if self.count[src] == 0 {
+                    0.0
+                } else {
+                    self.weight[src] - w
+                };
             }
             self.update_rate(src, fitness, kind);
         }
@@ -472,7 +529,14 @@ impl Active {
 /// Bd or link, simulating only the steps that change the population. The null steps in between
 /// are geometric with success probability (sum of rates) / (total step rate), so `steps` has the
 /// same distribution as in `run`, and censoring at max_steps is unchanged.
-fn run_skipping(out: &Adj, act: &mut Active, fitness: &[f64], pop: &mut Population, rng: &mut Rng, max_steps: u64) -> Outcome {
+fn run_skipping(
+    out: &Adj,
+    act: &mut Active,
+    fitness: &[f64],
+    pop: &mut Population,
+    rng: &mut Rng,
+    max_steps: u64,
+) -> Outcome {
     let n = pop.kind.len();
     if let Some(t) = pop.fixed() {
         return (if t == 1 { FIXED } else { EXTINCT }, 0, 0);
@@ -492,7 +556,13 @@ fn run_skipping(out: &Adj, act: &mut Active, fitness: &[f64], pop: &mut Populati
         let parent = act.draw(rng);
         let t = pop.kind[parent];
         let r = out.range(parent);
-        let differs = |k: usize| if pop.kind[out.idx[r.start + k] as usize] != t { out.weight(r.start + k) } else { 0.0 };
+        let differs = |k: usize| {
+            if pop.kind[out.idx[r.start + k] as usize] != t {
+                out.weight(r.start + k)
+            } else {
+                0.0
+            }
+        };
         let target = out.idx[r.start + rng.pick(r.len(), act.weight[parent], differs)] as usize;
         let old = pop.kind[target];
         pop.set(target, t);
@@ -521,8 +591,14 @@ pub fn simulate(
     seeds: &[u64],
     max_steps: u64,
 ) -> Runs {
-    assert!(!skip_null || matches!(rule, Rule::Bd | Rule::Link), "null-step skipping is Bd and link only");
-    assert!(skip_null || !matches!(rule, Rule::Link), "link runs with null-step skipping only");
+    assert!(
+        !skip_null || matches!(rule, Rule::Bd | Rule::Link),
+        "null-step skipping is Bd and link only"
+    );
+    assert!(
+        skip_null || !matches!(rule, Rule::Link),
+        "link runs with null-step skipping only"
+    );
     let out = Adj::new(indptr, indices, weights, false);
     let fitness = [1.0, r];
     let mut pop = Population::new(indptr.len() - 1, fitness.len());
@@ -532,7 +608,9 @@ pub fn simulate(
         for &seed in seeds {
             let mut rng = Rng::new(seed);
             pop.place(initial);
-            runs.push(run_skipping(&out, &mut act, &fitness, &mut pop, &mut rng, max_steps));
+            runs.push(run_skipping(
+                &out, &mut act, &fitness, &mut pop, &mut rng, max_steps,
+            ));
         }
     } else {
         // Both directions for every rule: O(edges), small next to the runs.
@@ -540,7 +618,9 @@ pub fn simulate(
         for &seed in seeds {
             let mut rng = Rng::new(seed);
             pop.place(initial);
-            runs.push(run(&out, &inc, rule, &fitness, &mut pop, &mut rng, max_steps));
+            runs.push(run(
+                &out, &inc, rule, &fitness, &mut pop, &mut rng, max_steps,
+            ));
         }
     }
     runs
@@ -569,7 +649,9 @@ mod tests {
     }
 
     fn complete(n: usize) -> Vec<(usize, usize)> {
-        (0..n).flat_map(|i| (0..n).filter(move |&j| j != i).map(move |j| (i, j))).collect()
+        (0..n)
+            .flat_map(|i| (0..n).filter(move |&j| j != i).map(move |j| (i, j)))
+            .collect()
     }
 
     fn star(n: usize) -> Vec<(usize, usize)> {
@@ -583,7 +665,12 @@ mod tests {
 
     /// Edges i -> i+1 and i -> i+2 (mod 5) of weights 1 to 3; in-weight differs from out-weight at nodes 0, 1 and 4.
     fn weighted_directed() -> (Vec<i32>, Vec<i32>, Vec<f64>) {
-        let mut graph = csr(5, &(0..5).flat_map(|i| [(i, (i + 1) % 5), (i, (i + 2) % 5)]).collect::<Vec<_>>());
+        let mut graph = csr(
+            5,
+            &(0..5)
+                .flat_map(|i| [(i, (i + 1) % 5), (i, (i + 2) % 5)])
+                .collect::<Vec<_>>(),
+        );
         for k in 0..graph.2.len() {
             graph.2[k] = 1.0 + (k % 3) as f64;
         }
@@ -597,8 +684,13 @@ mod tests {
     type Engine = (Rule, bool);
     // Engines that give the Moran formula on circulations such as the complete graph and the directed cycle.
     const MORAN: [Engine; 3] = [(Rule::Bd, false), (Rule::Bd, true), (Rule::Link, true)];
-    const ALL: [Engine; 5] =
-        [(Rule::Bd, false), (Rule::Bd, true), (Rule::Db, false), (Rule::Link, true), (Rule::Mixed(0.5), false)];
+    const ALL: [Engine; 5] = [
+        (Rule::Bd, false),
+        (Rule::Bd, true),
+        (Rule::Db, false),
+        (Rule::Link, true),
+        (Rule::Mixed(0.5), false),
+    ];
 
     fn initial(n: usize, mutant: usize) -> Vec<bool> {
         (0..n).map(|i| i == mutant).collect()
@@ -609,22 +701,46 @@ mod tests {
     }
 
     /// Fraction of runs fixed by a single mutant on node `mutant`, asserting nothing was censored.
-    fn fixation_prob((p, i, w): &(Vec<i32>, Vec<i32>, Vec<f64>), mutant: usize, r: f64, (rule, skip): Engine, repeats: usize) -> f64 {
-        let outcome = simulate(p, i, w, &initial(p.len() - 1, mutant), r, rule, skip, &seeds(repeats, 42), 1_000_000).outcome;
+    fn fixation_prob(
+        (p, i, w): &(Vec<i32>, Vec<i32>, Vec<f64>),
+        mutant: usize,
+        r: f64,
+        (rule, skip): Engine,
+        repeats: usize,
+    ) -> f64 {
+        let outcome = simulate(
+            p,
+            i,
+            w,
+            &initial(p.len() - 1, mutant),
+            r,
+            rule,
+            skip,
+            &seeds(repeats, 42),
+            1_000_000,
+        )
+        .outcome;
         assert!(outcome.iter().all(|&x| x != CENSORED));
         outcome.iter().filter(|&&x| x == FIXED).count() as f64 / repeats as f64
     }
 
     fn assert_close(got: f64, want: f64, repeats: usize) {
         let se = (want * (1.0 - want) / repeats as f64).sqrt();
-        assert!((got - want).abs() < 4.0 * se, "got {got}, want {want} +- {se}");
+        assert!(
+            (got - want).abs() < 4.0 * se,
+            "got {got}, want {want} +- {se}"
+        );
     }
 
     #[test]
     fn complete_graph_matches_moran_formula() {
         let (n, r, reps) = (10, 2.0_f64, 20_000);
         for e in MORAN {
-            assert_close(fixation_prob(&csr(n, &complete(n)), 0, r, e, reps), moran_fixation_prob(n, r), reps);
+            assert_close(
+                fixation_prob(&csr(n, &complete(n)), 0, r, e, reps),
+                moran_fixation_prob(n, r),
+                reps,
+            );
         }
     }
 
@@ -633,7 +749,11 @@ mod tests {
         let (n, r, reps) = (8, 1.5_f64, 20_000);
         let cycle: Vec<_> = (0..n).map(|i| (i, (i + 1) % n)).collect();
         for e in MORAN {
-            assert_close(fixation_prob(&csr(n, &cycle), 0, r, e, reps), moran_fixation_prob(n, r), reps);
+            assert_close(
+                fixation_prob(&csr(n, &cycle), 0, r, e, reps),
+                moran_fixation_prob(n, r),
+                reps,
+            );
         }
     }
 
@@ -641,8 +761,22 @@ mod tests {
     fn assert_always(graph: &(Vec<i32>, Vec<i32>, Vec<f64>), mutant: usize, expected: i8) {
         let (p, i, w) = graph;
         for (rule, skip) in ALL {
-            let outcome = simulate(p, i, w, &initial(p.len() - 1, mutant), 3.0, rule, skip, &seeds(200, 3), 1_000_000).outcome;
-            assert!(outcome.iter().all(|&x| x == expected), "mutant on {mutant}: expected {expected}");
+            let outcome = simulate(
+                p,
+                i,
+                w,
+                &initial(p.len() - 1, mutant),
+                3.0,
+                rule,
+                skip,
+                &seeds(200, 3),
+                1_000_000,
+            )
+            .outcome;
+            assert!(
+                outcome.iter().all(|&x| x == expected),
+                "mutant on {mutant}: expected {expected}"
+            );
         }
     }
 
@@ -652,7 +786,11 @@ mod tests {
     fn zero_weight_edges_are_never_used() {
         let (p, i, mut w) = csr(5, &undirected(&star(5)));
         for k in 0..w.len() {
-            w[k] = if (p[0] as usize..p[1] as usize).contains(&k) { i[k] as f64 } else { 0.0 };
+            w[k] = if (p[0] as usize..p[1] as usize).contains(&k) {
+                i[k] as f64
+            } else {
+                0.0
+            };
         }
         let graph = (p, i, w);
         assert_always(&graph, 0, FIXED);
@@ -665,7 +803,10 @@ mod tests {
     fn neutral_fixation_probs_sum_to_one() {
         let star = csr(6, &undirected(&star(6)));
         for e in ALL {
-            let mean = (0..6).map(|m| fixation_prob(&star, m, 1.0, e, 10_000)).sum::<f64>() / 6.0;
+            let mean = (0..6)
+                .map(|m| fixation_prob(&star, m, 1.0, e, 10_000))
+                .sum::<f64>()
+                / 6.0;
             assert_close(mean, 1.0 / 6.0, 60_000);
         }
     }
@@ -685,7 +826,11 @@ mod tests {
     #[test]
     fn db_directed_cycle_is_neutral() {
         let cycle: Vec<_> = (0..8).map(|i| (i, (i + 1) % 8)).collect();
-        assert_close(fixation_prob(&csr(8, &cycle), 0, 3.0, (Rule::Db, false), 20_000), 1.0 / 8.0, 20_000);
+        assert_close(
+            fixation_prob(&csr(8, &cycle), 0, 3.0, (Rule::Db, false), 20_000),
+            1.0 / 8.0,
+            20_000,
+        );
     }
 
     /// Exact fixation probability of one mutant with fitness r from each start node. A state is a
@@ -716,8 +861,11 @@ mod tests {
                     in_total[dead] += fitness(j) * weight;
                 }
                 let link_total: f64 = in_total.iter().sum();
-                let bd = |j: usize, weight: f64| fitness(j) / total_fitness * weight / out_weight[j];
-                let db = |j: usize, dead: usize, weight: f64| fitness(j) * weight / in_total[dead] / n as f64;
+                let bd =
+                    |j: usize, weight: f64| fitness(j) / total_fitness * weight / out_weight[j];
+                let db = |j: usize, dead: usize, weight: f64| {
+                    fitness(j) * weight / in_total[dead] / n as f64
+                };
                 let (mut p_move, mut p_fix_after_move) = (0.0, 0.0);
                 for &(j, dead, weight) in &edges {
                     if is_mutant(j) == is_mutant(dead) {
@@ -751,7 +899,11 @@ mod tests {
         let want = (n - 1) as f64 / n as f64 * (1.0 - 1.0 / r) / (1.0 - r.powi(1 - n as i32));
         let graph = csr(n, &complete(n));
         assert!((mean_exact(&graph, r, Rule::Db) - want).abs() < 1e-9);
-        assert_close(fixation_prob(&graph, 0, r, (Rule::Db, false), reps), want, reps);
+        assert_close(
+            fixation_prob(&graph, 0, r, (Rule::Db, false), reps),
+            want,
+            reps,
+        );
     }
 
     // On the broom raw weights, used here, give fixation_prob 0.296 at r=2 and row-normalized
@@ -762,7 +914,10 @@ mod tests {
         let reps = 200_000;
         for (graph, r) in [(broom(), 2.0), (weighted_directed(), 1.5)] {
             let n = graph.0.len() - 1;
-            let mean = (0..n).map(|m| fixation_prob(&graph, m, r, (Rule::Db, false), reps / n)).sum::<f64>() / n as f64;
+            let mean = (0..n)
+                .map(|m| fixation_prob(&graph, m, r, (Rule::Db, false), reps / n))
+                .sum::<f64>()
+                / n as f64;
             assert_close(mean, mean_exact(&graph, r, Rule::Db), reps);
         }
     }
@@ -772,7 +927,10 @@ mod tests {
     // Under Bd the star's hub and leaf differ a lot, so this also checks that link does not normalize rows.
     #[test]
     fn link_is_moran_on_undirected_graphs() {
-        let mut weighted = csr(6, &undirected(&[(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 0), (0, 3)]));
+        let mut weighted = csr(
+            6,
+            &undirected(&[(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 0), (0, 3)]),
+        );
         for row in 0..6 {
             for k in weighted.0[row] as usize..weighted.0[row + 1] as usize {
                 weighted.2[k] = 1.0 + ((row + weighted.1[k] as usize) % 3) as f64; // symmetric: W[i, j] = W[j, i]
@@ -782,10 +940,17 @@ mod tests {
         for (graph, r) in [(csr(8, &undirected(&star(8))), 2.0), (weighted, 1.5)] {
             let want = moran_fixation_prob(graph.0.len() - 1, r);
             for (node, prob) in exact(&graph, r, Rule::Link).into_iter().enumerate() {
-                assert!((prob - want).abs() < 1e-9, "exact link from node {node}: {prob}, Moran {want}");
+                assert!(
+                    (prob - want).abs() < 1e-9,
+                    "exact link from node {node}: {prob}, Moran {want}"
+                );
             }
             for mutant in [0, 1] {
-                assert_close(fixation_prob(&graph, mutant, r, (Rule::Link, true), reps), want, reps);
+                assert_close(
+                    fixation_prob(&graph, mutant, r, (Rule::Link, true), reps),
+                    want,
+                    reps,
+                );
             }
         }
     }
@@ -797,7 +962,11 @@ mod tests {
         let (graph, r, reps) = (weighted_directed(), 1.5, 20_000);
         let want = exact(&graph, r, Rule::Link);
         for mutant in [0, 1] {
-            assert_close(fixation_prob(&graph, mutant, r, (Rule::Link, true), reps), want[mutant], reps);
+            assert_close(
+                fixation_prob(&graph, mutant, r, (Rule::Link, true), reps),
+                want[mutant],
+                reps,
+            );
         }
     }
 
@@ -808,14 +977,24 @@ mod tests {
     fn mixed_matches_exact() {
         let (graph, reps) = (broom(), 200_000);
         for q in [0.5, 0.2] {
-            let mean = (0..6).map(|m| fixation_prob(&graph, m, 2.0, (Rule::Mixed(q), false), reps / 6)).sum::<f64>() / 6.0;
+            let mean = (0..6)
+                .map(|m| fixation_prob(&graph, m, 2.0, (Rule::Mixed(q), false), reps / 6))
+                .sum::<f64>()
+                / 6.0;
             assert_close(mean, mean_exact(&graph, 2.0, Rule::Mixed(q)), reps);
         }
         let star = csr(6, &undirected(&star(6)));
         for (node, prob) in exact(&star, 1.0, Rule::Mixed(0.5)).into_iter().enumerate() {
-            assert!((prob - 1.0 / 6.0).abs() < 1e-9, "exact mixed 0.5 from node {node}: {prob}");
+            assert!(
+                (prob - 1.0 / 6.0).abs() < 1e-9,
+                "exact mixed 0.5 from node {node}: {prob}"
+            );
         }
-        assert_close(fixation_prob(&star, 0, 1.0, (Rule::Mixed(0.5), false), 20_000), 1.0 / 6.0, 20_000);
+        assert_close(
+            fixation_prob(&star, 0, 1.0, (Rule::Mixed(0.5), false), 20_000),
+            1.0 / 6.0,
+            20_000,
+        );
     }
 
     // Bd and dB must keep drawing random numbers exactly as before, so that a saved run reruns
@@ -823,14 +1002,39 @@ mod tests {
     #[test]
     fn bd_and_db_runs_are_unchanged() {
         let recorded = [
-            (broom(), 2.0, [(27, 2394, 762), (21, 2004, 630), (62, 1623, 542)]),
-            (weighted_directed(), 1.5, [(33, 850, 429), (29, 874, 437), (24, 978, 456)]),
+            (
+                broom(),
+                2.0,
+                [(27, 2394, 762), (21, 2004, 630), (62, 1623, 542)],
+            ),
+            (
+                weighted_directed(),
+                1.5,
+                [(33, 850, 429), (29, 874, 437), (24, 978, 456)],
+            ),
         ];
         for ((p, i, w), r, want) in recorded {
             for ((rule, skip), want) in ALL[..3].iter().zip(want) {
-                let runs = simulate(&p, &i, &w, &initial(p.len() - 1, 0), r, *rule, *skip, &seeds(100, 0), 1_000_000);
+                let runs = simulate(
+                    &p,
+                    &i,
+                    &w,
+                    &initial(p.len() - 1, 0),
+                    r,
+                    *rule,
+                    *skip,
+                    &seeds(100, 0),
+                    1_000_000,
+                );
                 let fixed = runs.outcome.iter().filter(|&&x| x == FIXED).count();
-                assert_eq!((fixed, runs.steps.iter().sum::<u64>(), runs.n_changes.iter().sum::<u64>()), want);
+                assert_eq!(
+                    (
+                        fixed,
+                        runs.steps.iter().sum::<u64>(),
+                        runs.n_changes.iter().sum::<u64>()
+                    ),
+                    want
+                );
             }
         }
     }
@@ -839,7 +1043,18 @@ mod tests {
     fn zero_fitness_mutant_never_wins() {
         let (p, i, w) = csr(10, &complete(10));
         for (rule, skip) in ALL {
-            let outcome = simulate(&p, &i, &w, &initial(10, 0), 0.0, rule, skip, &seeds(5_000, 7), 1_000_000).outcome;
+            let outcome = simulate(
+                &p,
+                &i,
+                &w,
+                &initial(10, 0),
+                0.0,
+                rule,
+                skip,
+                &seeds(5_000, 7),
+                1_000_000,
+            )
+            .outcome;
             assert!(outcome.iter().all(|&x| x == EXTINCT));
         }
     }
@@ -851,7 +1066,12 @@ mod tests {
         for (rule, skip) in ALL {
             let runs = simulate(&p, &i, &w, &two_mutants, 1.0, rule, skip, &seeds(100, 0), 1);
             assert!(runs.outcome.iter().all(|&x| x == CENSORED));
-            assert!(runs.steps.iter().zip(&runs.n_changes).all(|(&s, &c)| s == 1 && c <= 1));
+            assert!(
+                runs.steps
+                    .iter()
+                    .zip(&runs.n_changes)
+                    .all(|(&s, &c)| s == 1 && c <= 1)
+            );
         }
     }
 
@@ -864,16 +1084,45 @@ mod tests {
             let whole = simulate(&p, &i, &w, &initial, 1.7, rule, skip, &seeds, 100_000);
             let first = simulate(&p, &i, &w, &initial, 1.7, rule, skip, &seeds[..17], 100_000);
             let second = simulate(&p, &i, &w, &initial, 1.7, rule, skip, &seeds[17..], 100_000);
-            assert_eq!(whole.outcome, first.outcome.iter().chain(&second.outcome).copied().collect::<Vec<_>>());
-            assert_eq!(whole.steps, first.steps.iter().chain(&second.steps).copied().collect::<Vec<_>>());
-            assert_eq!(whole.n_changes, first.n_changes.iter().chain(&second.n_changes).copied().collect::<Vec<_>>());
+            assert_eq!(
+                whole.outcome,
+                first
+                    .outcome
+                    .iter()
+                    .chain(&second.outcome)
+                    .copied()
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                whole.steps,
+                first
+                    .steps
+                    .iter()
+                    .chain(&second.steps)
+                    .copied()
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                whole.n_changes,
+                first
+                    .n_changes
+                    .iter()
+                    .chain(&second.n_changes)
+                    .copied()
+                    .collect::<Vec<_>>()
+            );
         }
     }
 
     /// (steps, n_changes) of the runs that ended with `outcome`.
     fn ending_in(runs: &Runs, outcome: i8) -> (Vec<u64>, Vec<u64>) {
         let keep = |col: &[u64]| -> Vec<u64> {
-            runs.outcome.iter().zip(col).filter(|(w, _)| **w == outcome).map(|(_, &x)| x).collect()
+            runs.outcome
+                .iter()
+                .zip(col)
+                .filter(|(w, _)| **w == outcome)
+                .map(|(_, &x)| x)
+                .collect()
         };
         (keep(&runs.steps), keep(&runs.n_changes))
     }
@@ -911,18 +1160,36 @@ mod tests {
             let (ks_steps, ks_changes) = (ks(&sa, &sb), ks(&ca, &cb));
             println!(
                 "{name:<22} {r:>4} {ending:<10} {:>6} / {:<6} {:>9.1} / {:<9.1} {:>8.2} / {:<8.2} {ks_steps:>9.4} {ks_changes:>9.4} {limit:>7.4}",
-                sa.len(), sb.len(), mean(&sa), mean(&sb), mean(&ca), mean(&cb)
+                sa.len(),
+                sb.len(),
+                mean(&sa),
+                mean(&sb),
+                mean(&ca),
+                mean(&cb)
             );
-            assert!(ks_steps < limit && ks_changes < limit, "{name}, {ending}: distributions differ");
+            assert!(
+                ks_steps < limit && ks_changes < limit,
+                "{name}, {ending}: distributions differ"
+            );
         }
         let reps = a.outcome.len();
-        let (pa, pb) = [a, b].map(|x| x.outcome.iter().filter(|&&w| w == FIXED).count() as f64 / reps as f64).into();
+        let (pa, pb) = [a, b]
+            .map(|x| x.outcome.iter().filter(|&&w| w == FIXED).count() as f64 / reps as f64)
+            .into();
         let se = (2.0 * pa * (1.0 - pa) / reps as f64).sqrt();
-        assert!((pa - pb).abs() < 4.0 * se, "{name}: fixation_prob {pa} vs {pb}");
+        assert!(
+            (pa - pb).abs() < 4.0 * se,
+            "{name}: fixation_prob {pa} vs {pb}"
+        );
     }
 
     fn weighted_directed_8() -> (Vec<i32>, Vec<i32>, Vec<f64>) {
-        let mut graph = csr(8, &(0..8).flat_map(|i| [(i, (i + 1) % 8), (i, (i + 3) % 8)]).collect::<Vec<_>>());
+        let mut graph = csr(
+            8,
+            &(0..8)
+                .flat_map(|i| [(i, (i + 1) % 8), (i, (i + 3) % 8)])
+                .collect::<Vec<_>>(),
+        );
         for k in 0..graph.2.len() {
             graph.2[k] = 1.0 + (k % 3) as f64;
         }
@@ -942,11 +1209,34 @@ mod tests {
         let reps = 20_000;
         println!(
             "\n{:<22} {:>4} {:<10} {:>13} {:>21} {:>19} {:>9} {:>9} {:>7}",
-            "graph", "r", "ending", "runs", "mean steps", "mean n_changes", "KS steps", "KS chg", "limit"
+            "graph",
+            "r",
+            "ending",
+            "runs",
+            "mean steps",
+            "mean n_changes",
+            "KS steps",
+            "KS chg",
+            "limit"
         );
-        println!("{:<42} {:>13} {:>21} {:>19}", "", "plain / skip", "plain / skip", "plain / skip");
+        println!(
+            "{:<42} {:>13} {:>21} {:>19}",
+            "", "plain / skip", "plain / skip", "plain / skip"
+        );
         for (name, (p, i, w), r) in graphs {
-            let [plain, skip] = [false, true].map(|s| simulate(&p, &i, &w, &initial(p.len() - 1, 0), r, Rule::Bd, s, &seeds(reps, 11), 1 << 40));
+            let [plain, skip] = [false, true].map(|s| {
+                simulate(
+                    &p,
+                    &i,
+                    &w,
+                    &initial(p.len() - 1, 0),
+                    r,
+                    Rule::Bd,
+                    s,
+                    &seeds(reps, 11),
+                    1 << 40,
+                )
+            });
             assert_agree(name, r, &plain, &skip);
         }
     }
@@ -966,7 +1256,19 @@ mod tests {
                 let row_total: f64 = w[range.clone()].iter().sum();
                 w[range].iter_mut().for_each(|x| *x /= row_total);
             }
-            let [bd, link] = [Rule::Bd, Rule::Link].map(|rule| simulate(&p, &i, &w, &initial(p.len() - 1, 1), r, rule, true, &seeds(reps, 5), 1 << 40));
+            let [bd, link] = [Rule::Bd, Rule::Link].map(|rule| {
+                simulate(
+                    &p,
+                    &i,
+                    &w,
+                    &initial(p.len() - 1, 1),
+                    r,
+                    rule,
+                    true,
+                    &seeds(reps, 5),
+                    1 << 40,
+                )
+            });
             assert_agree(name, r, &bd, &link);
         }
     }

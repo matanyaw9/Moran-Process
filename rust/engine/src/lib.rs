@@ -1,9 +1,12 @@
-pub mod moran;
 pub mod deme;
+pub mod moran;
 
 #[cfg(feature = "python")]
 mod python {
-    use crate::{deme, moran::{self, Rule}};
+    use crate::{
+        deme,
+        moran::{self, Rule},
+    };
     use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
     use pyo3::exceptions::PyValueError;
     use pyo3::prelude::*;
@@ -21,29 +24,52 @@ mod python {
         skip_null_steps: bool,
         seeds: PyReadonlyArray1<'py, u64>,
         max_steps: u64,
-    ) -> PyResult<(Bound<'py, PyArray1<i8>>, Bound<'py, PyArray1<u64>>, Bound<'py, PyArray1<u64>>)> {
+    ) -> PyResult<(
+        Bound<'py, PyArray1<i8>>,
+        Bound<'py, PyArray1<u64>>,
+        Bound<'py, PyArray1<u64>>,
+    )> {
         let rule = match update_rule {
             "Bd" => Rule::Bd,
             "dB" => Rule::Db,
             "link" => Rule::Link,
             _ => match update_rule.strip_prefix("mixed:").map(str::parse::<f64>) {
                 Some(Ok(q)) if 0.0 < q && q < 1.0 => Rule::Mixed(q),
-                _ => return Err(PyValueError::new_err("update_rule must be 'Bd', 'dB', 'link' or 'mixed:q' with 0 < q < 1")),
+                _ => {
+                    return Err(PyValueError::new_err(
+                        "update_rule must be 'Bd', 'dB', 'link' or 'mixed:q' with 0 < q < 1",
+                    ));
+                }
             },
         };
         match (rule, skip_null_steps) {
-            (Rule::Db | Rule::Mixed(_), true) => return Err(PyValueError::new_err("skip_null_steps is Bd and link only")),
+            (Rule::Db | Rule::Mixed(_), true) => {
+                return Err(PyValueError::new_err("skip_null_steps is Bd and link only"));
+            }
             (Rule::Link, false) => return Err(PyValueError::new_err("link needs skip_null_steps")),
             _ => {}
         }
-        let (indptr, indices, weights) = (indptr.as_slice()?, indices.as_slice()?, weights.as_slice()?);
+        let (indptr, indices, weights) =
+            (indptr.as_slice()?, indices.as_slice()?, weights.as_slice()?);
         let (initial, seeds) = (initial.as_slice()?, seeds.as_slice()?);
         let runs = py.detach(|| {
             moran::simulate(
-                indptr, indices, weights, initial, r, rule, skip_null_steps, seeds, max_steps,
+                indptr,
+                indices,
+                weights,
+                initial,
+                r,
+                rule,
+                skip_null_steps,
+                seeds,
+                max_steps,
             )
         });
-        Ok((runs.outcome.into_pyarray(py), runs.steps.into_pyarray(py), runs.n_changes.into_pyarray(py)))
+        Ok((
+            runs.outcome.into_pyarray(py),
+            runs.steps.into_pyarray(py),
+            runs.n_changes.into_pyarray(py),
+        ))
     }
 
     /// The deme model: M (shares of each deme's founders, row = source deme) as CSR, one deme per node.
@@ -59,14 +85,23 @@ mod python {
         r: f64,
         seeds: PyReadonlyArray1<'py, u64>,
         max_steps: u64,
-    ) -> PyResult<(Bound<'py, PyArray1<i8>>, Bound<'py, PyArray1<u64>>, Bound<'py, PyArray1<u64>>)> {
-        let (indptr, indices, shares) = (indptr.as_slice()?, indices.as_slice()?, shares.as_slice()?);
+    ) -> PyResult<(
+        Bound<'py, PyArray1<i8>>,
+        Bound<'py, PyArray1<u64>>,
+        Bound<'py, PyArray1<u64>>,
+    )> {
+        let (indptr, indices, shares) =
+            (indptr.as_slice()?, indices.as_slice()?, shares.as_slice()?);
         let (initial_mutants, seeds) = (initial_mutants.as_slice()?, seeds.as_slice()?);
         let runs = py.detach(|| {
             let migration = deme::MigrationMatrix::from_csr(indptr, indices, shares);
             deme::simulate(&migration, initial_mutants, deme_size, r, seeds, max_steps)
         });
-        Ok((runs.outcome.into_pyarray(py), runs.steps.into_pyarray(py), runs.n_changes.into_pyarray(py)))
+        Ok((
+            runs.outcome.into_pyarray(py),
+            runs.steps.into_pyarray(py),
+            runs.n_changes.into_pyarray(py),
+        ))
     }
 
     #[pymodule]

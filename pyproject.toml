@@ -34,6 +34,10 @@ features = ["python"]
 [tool.uv]
 cache-keys = [{ file = "pyproject.toml" }, { file = "rust/engine/Cargo.toml" }, { file = "rust/engine/src/**/*.rs" }]
 
+# Black, the formatter VS Code runs on save (.vscode/settings.json), at the width this code already uses.
+[tool.black]
+line-length = 120
+
 [dependency-groups]
 dev = [
     "ipykernel>=7.3.0",
