@@ -38,6 +38,40 @@ def _checked(W, initial, r, seeds):
     return W, initial, seeds
 
 
+DEME_MIGRATIONS = ("flux", "receive", "send")
+
+
+def _deme_parameters(update_rule):
+    """'deme:K=100,m=0.01,migration=flux' -> (100, 0.01, 'flux'). Every key is required, since the rule
+    string is part of the results key."""
+    fields = dict(item.split("=", 1) for item in update_rule.removeprefix("deme:").split(","))
+    if fields.keys() != {"K", "m", "migration"}:
+        raise ValueError(f"update_rule must be 'deme:K=..,m=..,migration=..', not {update_rule!r}")
+    deme_size, m, migration = int(fields["K"]), float(fields["m"]), fields["migration"]
+    if deme_size < 2 or not 0 < m <= 1 or migration not in DEME_MIGRATIONS:
+        raise ValueError(f"deme rule needs K >= 2, 0 < m <= 1 and migration in {DEME_MIGRATIONS}: {update_rule!r}")
+    return deme_size, m, migration
+
+
+def migration_matrix(W, m, migration):
+    """M[j, i]: the share of deme i's founders that come from deme j, with W[j, i] read as transport
+    j -> i. Every column sums to 1; the diagonal is the share that stays home."""
+    if W.diagonal().any():
+        raise ValueError("W must have no self-loops: a deme's own share is the diagonal of M")
+    if migration == "flux":
+        M = m * W
+    elif migration == "receive":
+        in_weight = W.sum(axis=0)
+        M = m * W @ sp.diags_array(1 / np.where(in_weight > 0, in_weight, 1))
+    elif migration == "send":
+        out_weight = W.sum(axis=1)
+        M = m * sp.diags_array(1 / np.where(out_weight > 0, out_weight, 1)) @ W
+    stay = 1 - M.sum(axis=0)
+    if (stay < 0).any():
+        raise ValueError(f"m = {m} gives some deme more than all its founders from others; lower m")
+    return sp.csr_array(M + sp.diags_array(stay))
+
+
 def simulate(W, initial, r, seeds, update_rule="Bd", max_steps=10**10, skip_null_steps=False):
     """Runs the Moran process once per seed, every run from `initial`, on the Rust engine.
 
@@ -52,11 +86,24 @@ def simulate(W, initial, r, seeds, update_rule="Bd", max_steps=10**10, skip_null
     update_rule="link": edge j -> i (j replaces i) drawn with probability f_j W[j, i] over all edges
     (Lieberman et al. 2005); skip_null_steps=True only. update_rule="mixed:q", 0 < q < 1: each step is
     Bd with probability q, else dB; skip_null_steps=False only.
+    update_rule="deme:K=..,m=..,migration=flux|receive|send": the deme model (RESEARCH_BACKGROUND.md
+    section 4), one deme of K cells per node, M built from W by migration_matrix; steps are generations.
 
     skip_null_steps=True (Bd and link) draws the number of steps that change nothing instead of
     simulating them: the same distribution, but different numbers from the same seeds.
     """
     W, initial, seeds = _checked(W, initial, r, seeds)
+    if update_rule.startswith("deme:"):
+        if skip_null_steps:
+            raise ValueError("deme rules have no null steps to skip")
+        deme_size, m, migration = _deme_parameters(update_rule)
+        M = migration_matrix(W, m, migration)
+        outcome, steps, n_changes = _engine.simulate_demes(
+            # M as CSR, row j = source deme j: the layout MigrationMatrix::from_csr reads
+            M.indptr.astype(np.int32, copy=False), M.indices.astype(np.int32, copy=False), M.data,
+            initial.astype(np.uint64), deme_size, float(r), seeds, int(max_steps),
+        )
+        return {"outcome": outcome, "steps": steps, "n_changes": n_changes}
     outcome, steps, n_changes = _engine.simulate(
         W.indptr.astype(np.int32, copy=False), W.indices.astype(np.int32, copy=False), W.data,
         initial, float(r), update_rule, skip_null_steps, seeds, int(max_steps),

@@ -1,8 +1,12 @@
+import itertools
+
 import numpy as np
 import pytest
 import scipy.sparse as sp
+from scipy.stats import binom
 
-from moran_graphs.engine import CENSORED, ENGINES, EXTINCT, FIXED, simulate, simulate_python, summarize_block
+from moran_graphs.engine import (CENSORED, ENGINES, EXTINCT, FIXED, migration_matrix, simulate, simulate_python,
+                                 summarize_block)
 
 
 def complete(n):
@@ -122,3 +126,78 @@ def test_zero_weight_rows_waste_the_step(engine):
     seeds = np.arange(50, dtype=np.uint64)
     assert (engine(W, initial(5, 0), 3.0, seeds, max_steps=100_000)["outcome"] == FIXED).all()
     assert (engine(W, initial(5, 1), 3.0, seeds, max_steps=100_000)["outcome"] == EXTINCT).all()
+
+
+# W[j, i] is transport j -> i, with in-weights (3, 1, 1) and out-weights (2, 1, 2). Hand-computed M for m = 0.1.
+DEME_W = sp.csr_array(np.array([[0, 1, 1], [1, 0, 0], [2, 0, 0.]]))
+
+
+@pytest.mark.parametrize("migration, want", [
+    ("flux", [[0.7, 0.1, 0.1], [0.1, 0.9, 0], [0.2, 0, 0.9]]),
+    ("receive", [[0.9, 0.1, 0.1], [0.1 / 3, 0.9, 0], [0.2 / 3, 0, 0.9]]),
+    ("send", [[0.8, 0.05, 0.05], [0.1, 0.95, 0], [0.1, 0, 0.95]]),
+])
+def test_migration_matrix(migration, want):
+    M = migration_matrix(DEME_W, 0.1, migration)
+    np.testing.assert_allclose(M.toarray(), want, atol=1e-15)
+    np.testing.assert_allclose(M.sum(axis=0), 1, atol=1e-15)
+
+
+def test_migration_matrix_errors():
+    with pytest.raises(ValueError, match="lower m"):
+        migration_matrix(DEME_W, 0.5, "flux")  # deme 0 would receive 1.5 of its founders
+    with pytest.raises(ValueError, match="self-loops"):
+        migration_matrix(sp.csr_array(np.ones((2, 2))), 0.1, "flux")
+
+
+@pytest.mark.parametrize("update_rule", [
+    "deme:K=10,m=0.1", "deme:K=10,m=0.1,migration=flux,x=1", "deme:K=1,m=0.1,migration=flux",
+    "deme:K=10,m=0,migration=flux", "deme:K=10,m=1.5,migration=flux", "deme:K=10,m=0.1,migration=sideways",
+])
+def test_deme_rule_errors(update_rule):
+    with pytest.raises(ValueError, match="update_rule|deme rule"):
+        simulate(DEME_W, initial(3), 1.0, np.arange(1, dtype=np.uint64), update_rule)
+
+
+def test_deme_rule_has_no_null_steps():
+    with pytest.raises(ValueError, match="null steps"):
+        simulate(DEME_W, initial(3), 1.0, np.arange(1, dtype=np.uint64), "deme:K=10,m=0.1,migration=flux",
+                 skip_null_steps=True)
+
+
+def exact_deme_chain(M, deme_size, r):
+    """Every non-absorbed state of the deme model (mutant count per deme), with its exact fixation probability
+    and mean fixation time (conditional on fixation), from the absorbing chain over all (K + 1)^D states.
+    A generation: grow, mix through M's columns, then an independent Binomial(K, mixed share) per deme."""
+    states = np.array(list(itertools.product(range(deme_size + 1), repeat=M.shape[0])))
+    grown = r * states / (r * states + deme_size - states)
+    mixed = grown @ M  # mixed[s, i] = sum_j grown[s, j] M[j, i]
+    P = binom.pmf(states[None, :, :], deme_size, mixed[:, None, :]).prod(axis=2)  # P[from, to]
+    fixed = (states == deme_size).all(axis=1)
+    transient = ~fixed & (states > 0).any(axis=1)
+    I_minus_P = np.eye(transient.sum()) - P[np.ix_(transient, transient)]
+    fixation_prob = np.linalg.solve(I_minus_P, P[np.ix_(transient, fixed)].sum(axis=1))
+    v = np.linalg.solve(I_minus_P, fixation_prob)  # v = fixation_prob * mean_fixation_time
+    return states[transient], fixation_prob, v / fixation_prob
+
+
+# The whole Python path (rule string, migration_matrix, the CSR handoff, the Rust engine) against the exact
+# chain on a directed, unbalanced graph, from one mutant cell in each deme: fixation_prob and mean fixation
+# time (conditional on fixation), each within 5 SE.
+@pytest.mark.parametrize("r, migration", [(1.0, "flux"), (1.5, "flux"), (1.5, "receive"), (0.8, "send")])
+def test_deme_model_matches_exact_chain(r, migration):
+    W = sp.csr_array(np.array([[0, 2, 0], [0, 0, 1], [1, 1, 0.]]))
+    deme_size, m, repeats = 4, 0.2, 40_000
+    states, fixation_prob, mean_fixation_time = exact_deme_chain(migration_matrix(W, m, migration).toarray(),
+                                                                 deme_size, r)
+    for start in range(3):
+        k = np.flatnonzero((states == np.eye(3, dtype=int)[start]).all(axis=1))[0]
+        result = simulate(W, initial(3, start), r, np.arange(repeats, dtype=np.uint64),
+                          f"deme:K={deme_size},m={m},migration={migration}")
+        assert (result["outcome"] != CENSORED).all()
+        fixed = result["outcome"] == FIXED
+        se = np.sqrt(fixation_prob[k] * (1 - fixation_prob[k]) / repeats)
+        assert abs(fixed.mean() - fixation_prob[k]) < 5 * se, (start, fixed.mean(), fixation_prob[k])
+        times = result["steps"][fixed].astype(np.float64)
+        time_se = times.std(ddof=1) / np.sqrt(len(times))
+        assert abs(times.mean() - mean_fixation_time[k]) < 5 * time_se, (start, times.mean(), mean_fixation_time[k])
